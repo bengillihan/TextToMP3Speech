@@ -32,6 +32,8 @@ PACIFIC = pytz.timezone('America/Los_Angeles')
 MAX_TITLE_LENGTH = 200  # PodcastPal's Episode.title column
 R2_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 PODCASTPAL_TIMEOUT = (5, 30)
+DEFAULT_FEED_RETENTION_DAYS = 30
+MAX_FEED_RETENTION_DAYS = 3650
 
 
 class PublishError(Exception):
@@ -195,7 +197,13 @@ def _api_message(response):
 
 
 def list_feeds():
-    """Feeds the integration may publish to: [{'id': int, 'name': str}]."""
+    """Ask PodcastPal which feeds this integration may publish to.
+
+    Called on every Publish-form load (no caching), so feeds created after
+    deployment appear immediately. Returns
+    ``{'feeds': [{'id', 'name'}], 'can_create_feeds': bool}``; the server
+    decides both, and enforces them again when publishing or creating.
+    """
     try:
         response = requests.get(
             f"{app.config['PODCASTPAL_BASE_URL']}/api/integration/v1/feeds",
@@ -208,9 +216,51 @@ def list_feeds():
         logger.error('PodcastPal feed list returned HTTP %s', response.status_code)
         raise PublishError('PodcastPal refused the feed list request (check the integration settings).')
     try:
-        return [{'id': int(f['id']), 'name': str(f['name'])} for f in response.json()['feeds']]
-    except (ValueError, KeyError, TypeError):
+        payload = response.json()
+        feeds = [{'id': int(f['id']), 'name': str(f['name'])} for f in payload['feeds']]
+        return {'feeds': feeds, 'can_create_feeds': payload.get('can_create_feeds') is True}
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise PublishError('PodcastPal returned an unexpected feed list.')
+
+
+def create_feed(creation_id, name, description='', retention_days=DEFAULT_FEED_RETENTION_DAYS):
+    """Create a feed in PodcastPal. Safe to repeat with the same ``creation_id``.
+
+    Never publishes anything. All recurring is always sent as off. Returns
+    ``{'id', 'name', 'rss_url', 'created'}``.
+    """
+    body = {
+        'creation_id': creation_id,
+        'name': name,
+        'description': description or '',
+        'retention_period': int(retention_days),
+        'all_recurring': False,
+    }
+    try:
+        response = requests.post(
+            f"{app.config['PODCASTPAL_BASE_URL']}/api/integration/v1/feeds",
+            json=body, headers=_podcastpal_headers(), timeout=PODCASTPAL_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        logger.error('PodcastPal feed creation failed: %s', type(exc).__name__)
+        raise PublishError(
+            'Could not confirm the feed was created. It is safe to press Create feed again; '
+            'it will not make a duplicate.'
+        )
+    if response.status_code == 403:
+        raise PublishError('Creating feeds is not enabled in PodcastPal.')
+    if response.status_code == 409:
+        raise PublishError(f'A feed named "{name}" already exists in PodcastPal. Pick it from the list instead.')
+    if response.status_code not in (200, 201):
+        detail = _api_message(response)
+        logger.error('PodcastPal feed creation returned HTTP %s', response.status_code)
+        raise PublishError('PodcastPal did not create the feed' + (f': {detail}' if detail else f' (HTTP {response.status_code})') + '.')
+    try:
+        feed = response.json()['feed']
+        return {'id': int(feed['id']), 'name': str(feed['name']),
+                'rss_url': feed.get('rss_url'), 'created': response.status_code == 201}
+    except (ValueError, KeyError, TypeError):
+        raise PublishError('PodcastPal returned an unexpected response. Reload this page to see whether the feed exists.')
 
 
 def register_episode(publication):

@@ -13,7 +13,10 @@ from sqlalchemy.orm import defer, with_expression
 from urllib.parse import urlparse
 
 from app import app, db
-from forms import LoginForm, RegistrationForm, ConversionForm, PodcastPublishForm, PodcastRetryForm
+from forms import (
+    LoginForm, RegistrationForm, ConversionForm,
+    PodcastFeedCreateForm, PodcastPublishForm, PodcastRetryForm,
+)
 from models import (
     RETENTION_POLICY_CHOICES,
     User,
@@ -469,33 +472,40 @@ def publish_conversion(uuid):
 
     existing = PodcastPublication.query.filter_by(conversion_uuid=conversion.uuid).all()
 
-    try:
-        feeds = podcast_publisher.list_feeds()
-        feeds_error = None
-    except podcast_publisher.PublishError as exc:
-        feeds, feeds_error = [], str(exc)
+    # Always ask PodcastPal afresh, so feeds created elsewhere show up at once.
+    feeds, can_create, feeds_error = _load_feeds()
 
     form = PodcastPublishForm()
-    form.feed_id.choices = [(f['id'], f['name']) for f in feeds]
+    _set_feed_choices(form, feeds, can_create)
     if request.method == 'GET':
         form.title.data = conversion.title[:200]
+        form.feed_creation_id.data = str(uuid_module.uuid4())
+        form.new_feed_retention.data = podcast_publisher.DEFAULT_FEED_RETENTION_DAYS
 
-    if form.validate_on_submit() and not feeds_error:
-        scheduled = form.release_mode.data == 'schedule'
-        release_at = podcast_publisher.now_utc()
-        error = None
-        if scheduled:
-            try:
-                release_at = podcast_publisher.parse_pacific_local(form.release_at.data or '')
-            except ValueError as exc:
-                error = str(exc) if 'daylight' in str(exc) else 'Choose a release date and time.'
+    if request.method == 'POST' and not feeds_error:
+        if request.form.get('action') == 'create_feed':
+            _handle_create_feed(form, can_create)
+            feeds, can_create, feeds_error = _load_feeds()
+            _set_feed_choices(form, feeds, can_create)
+        elif form.validate_on_submit():
+            if form.feed_id.data == 0:
+                form.feed_id.errors.append('Create the feed first, then publish.')
             else:
-                if release_at <= podcast_publisher.now_utc():
-                    error = 'A scheduled release must be in the future (Pacific time).'
-        if error:
-            form.release_at.errors.append(error)
-        else:
-            return _submit_publication(conversion, form, feeds, scheduled, release_at)
+                scheduled = form.release_mode.data == 'schedule'
+                release_at = podcast_publisher.now_utc()
+                error = None
+                if scheduled:
+                    try:
+                        release_at = podcast_publisher.parse_pacific_local(form.release_at.data or '')
+                    except ValueError as exc:
+                        error = str(exc) if 'daylight' in str(exc) else 'Choose a release date and time.'
+                    else:
+                        if release_at <= podcast_publisher.now_utc():
+                            error = 'A scheduled release must be in the future (Pacific time).'
+                if error:
+                    form.release_at.errors.append(error)
+                else:
+                    return _submit_publication(conversion, form, feeds, scheduled, release_at)
 
     return render_template(
         'publish.html',
@@ -503,9 +513,78 @@ def publish_conversion(uuid):
         conversion=conversion,
         form=form,
         feeds_error=feeds_error,
+        can_create_feeds=can_create,
         existing=existing,
         retry_form=PodcastRetryForm(),
         utc_to_pacific=podcast_publisher.utc_naive_to_pacific,
+    )
+
+
+def _load_feeds():
+    try:
+        result = podcast_publisher.list_feeds()
+        return result['feeds'], result['can_create_feeds'], None
+    except podcast_publisher.PublishError as exc:
+        return [], False, str(exc)
+
+
+def _set_feed_choices(form, feeds, can_create):
+    choices = [(f['id'], f['name']) for f in feeds]
+    if can_create:
+        choices.append((0, 'Create new feed\u2026'))
+    form.feed_id.choices = choices
+
+
+def _handle_create_feed(form, can_create):
+    """Create a PodcastPal feed from the Publish form. Never publishes.
+
+    The hidden ``feed_creation_id`` is PodcastPal's idempotency key: a
+    double-click, reload-and-resubmit or timeout retry of the same page can
+    only ever yield one feed. It rotates after a success so the next
+    "Create new feed" on this page is a genuinely new request.
+    """
+    if not can_create:
+        flash('Creating feeds is not enabled.', 'warning')
+        return
+    create_form = PodcastFeedCreateForm()
+    if not create_form.validate():
+        for field in ('new_feed_name', 'new_feed_description', 'new_feed_retention', 'feed_creation_id'):
+            getattr(form, field).errors = list(getattr(create_form, field).errors)
+        if create_form.errors.get('csrf_token'):
+            flash('Your session expired. Please try again.', 'warning')
+        if create_form.errors.get('feed_creation_id'):
+            flash('This page is out of date. Reload it and try again.', 'warning')
+        return
+    try:
+        uuid_module.UUID(create_form.feed_creation_id.data)
+        created = podcast_publisher.create_feed(
+            create_form.feed_creation_id.data,
+            create_form.new_feed_name.data.strip(),
+            (create_form.new_feed_description.data or '').strip(),
+            create_form.new_feed_retention.data,
+        )
+    except ValueError:
+        form.feed_creation_id.errors = ['Reload the page and try again.']
+        return
+    except podcast_publisher.PublishError as exc:
+        flash(str(exc), 'danger')
+        return
+
+    # Select the new feed, keep everything else the user typed, and require a
+    # fresh, explicit approval and Publish click.
+    form.feed_id.data = created['id']
+    form.new_feed_name.data = ''
+    form.new_feed_description.data = ''
+    form.new_feed_retention.data = podcast_publisher.DEFAULT_FEED_RETENTION_DAYS
+    form.feed_creation_id.data = str(uuid_module.uuid4())
+    form.approve_public.data = False
+    form.action.data = 'publish'
+    flash(
+        ('Created feed "%s"' if created['created'] else 'Feed "%s" already exists from this request')
+        % created['name']
+        + ' (episodes stay for %s days, All recurring off). Nothing is published yet: review the episode and press Publish.'
+        % create_form.new_feed_retention.data,
+        'success',
     )
 
 

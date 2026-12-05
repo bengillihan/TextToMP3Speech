@@ -50,6 +50,7 @@
         {% else %}
         <form method="POST" novalidate>
             {{ form.hidden_tag() }}
+            {# 'action' is set by whichever button was clicked; default is publish. #}
 
             <div class="mb-3">
                 {{ form.title.label(class="form-label") }}
@@ -65,8 +66,38 @@
 
             <div class="mb-3">
                 {{ form.feed_id.label(class="form-label") }}
-                {{ form.feed_id(class="form-select") }}
+                {{ form.feed_id(class="form-select" + (" is-invalid" if form.feed_id.errors else "")) }}
+                {% for e in form.feed_id.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+                <div class="form-text">The list is loaded from PodcastPal each time you open this page.</div>
             </div>
+
+            {% if can_create_feeds %}
+            <div class="card mb-3" id="new-feed-fields">
+                <div class="card-body">
+                    <h6 class="card-title">New feed</h6>
+                    <div class="mb-3">
+                        {{ form.new_feed_name.label(class="form-label") }}
+                        {{ form.new_feed_name(class="form-control" + (" is-invalid" if form.new_feed_name.errors else ""), maxlength=200) }}
+                        {% for e in form.new_feed_name.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+                    </div>
+                    <div class="mb-3">
+                        {{ form.new_feed_description.label(class="form-label") }}
+                        {{ form.new_feed_description(class="form-control", rows=2, maxlength=4000) }}
+                        {% for e in form.new_feed_description.errors %}<div class="text-danger small">{{ e }}</div>{% endfor %}
+                    </div>
+                    <div class="mb-3">
+                        {{ form.new_feed_retention.label(class="form-label") }}
+                        {{ form.new_feed_retention(class="form-control" + (" is-invalid" if form.new_feed_retention.errors else ""), min=1, max=3650) }}
+                        {% for e in form.new_feed_retention.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+                        <div class="form-text">Ordinary episodes drop out of the feed after this many days. "All recurring" is off for new feeds.</div>
+                    </div>
+                    <button type="submit" class="btn btn-secondary" id="create-feed-submit" data-action="create_feed">
+                        <i class="fas fa-plus"></i> Create feed
+                    </button>
+                    <div class="form-text mt-2">Creating a feed does <strong>not</strong> publish this episode. Your title, description and release settings are kept.</div>
+                </div>
+            </div>
+            {% endif %}
 
             <div class="mb-3">
                 <label class="form-label d-block">{{ form.release_mode.label.text }}</label>
@@ -99,7 +130,7 @@
                 <div class="form-text">Podcast apps need an unauthenticated link, so anyone who has the link can listen.</div>
             </div>
 
-            <button type="submit" class="btn btn-primary" id="publish-submit">
+            <button type="submit" class="btn btn-primary" id="publish-submit" data-action="publish">
                 <i class="fas fa-podcast"></i> Publish
             </button>
             <a href="{{ url_for('conversions') }}" class="btn btn-outline-secondary">Cancel</a>
@@ -113,16 +144,40 @@
     var radios = document.querySelectorAll('input[name="release_mode"]');
     var fields = document.getElementById('schedule-fields');
     var submit = document.getElementById('publish-submit');
+    var feed = document.getElementById('feed_id');
+    var newFeed = document.getElementById('new-feed-fields');
+    var createBtn = document.getElementById('create-feed-submit');
+    var action = document.getElementById('action');
     if (!fields) { return; }
     function sync() {
         var scheduled = document.getElementById('release_mode_schedule').checked;
         fields.style.display = scheduled ? '' : 'none';
-        if (submit) { submit.innerHTML = '<i class="fas fa-podcast"></i> ' + (scheduled ? 'Schedule' : 'Publish now'); }
+        var creating = !!(newFeed && feed && feed.value === '0');
+        if (newFeed) { newFeed.style.display = creating ? '' : 'none'; }
+        if (submit) {
+            submit.style.display = creating ? 'none' : '';
+            submit.innerHTML = '<i class="fas fa-podcast"></i> ' + (scheduled ? 'Schedule' : 'Publish now');
+        }
     }
     radios.forEach(function (r) { r.addEventListener('change', sync); });
+    if (feed) { feed.addEventListener('change', sync); }
     sync();
     var form = fields.closest('form');
-    if (form) { form.addEventListener('submit', function () { if (submit) { submit.disabled = true; submit.textContent = 'Uploading…'; } }); }
+    if (!form) { return; }
+    // Which button was pressed decides the action; Enter never submits implicitly,
+    // so a stray keypress can neither publish nor create a feed.
+    form.addEventListener('click', function (e) {
+        var btn = e.target.closest('button[data-action]');
+        if (btn && action) { action.value = btn.getAttribute('data-action'); }
+    });
+    form.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); }
+    });
+    form.addEventListener('submit', function () {
+        var busy = action && action.value === 'create_feed' ? createBtn : submit;
+        [submit, createBtn].forEach(function (b) { if (b) { b.disabled = true; } });
+        if (busy) { busy.textContent = action.value === 'create_feed' ? 'Creating\u2026' : 'Uploading\u2026'; }
+    });
 })();
 </script>
 {% endblock %}

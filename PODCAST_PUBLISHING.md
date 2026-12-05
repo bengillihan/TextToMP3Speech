@@ -32,11 +32,18 @@ Converter (this repo / Railway):
 | `R2_MEDIA_BASE_URL` | yes | `https://audio.<your-domain>` — the stable public hostname for the bucket. |
 | `R2_KEY_PREFIX` | no | Default `podcasts`. |
 
-PodcastPal: `PODCASTPAL_INTEGRATION_TOKEN`, `PODCASTPAL_INTEGRATION_USER_EMAIL`, `PODCASTPAL_MEDIA_HOSTS` (must contain the hostname of `R2_MEDIA_BASE_URL`), optional `PODCASTPAL_INTEGRATION_FEED_IDS` (see PodcastPal README).
+PodcastPal: `PODCASTPAL_INTEGRATION_TOKEN`, `PODCASTPAL_INTEGRATION_USER_EMAIL`, `PODCASTPAL_MEDIA_HOSTS` (must contain the hostname of `R2_MEDIA_BASE_URL`), then either `PODCASTPAL_INTEGRATION_FEED_IDS` (restricted mode, the default) **or** `PODCASTPAL_INTEGRATION_FEED_SCOPE=all_owned` (+ optional `PODCASTPAL_INTEGRATION_ALLOW_FEED_CREATION=true`). See the PodcastPal README.
 
 ## Database
 
 New table `podcast_publication` (no existing table changes). Created automatically at startup by `ensure_database_schema()` even with `AUTO_CREATE_TABLES=false`; or run `python -m flask --app main ensure-db-schema`.
+
+## Feeds: automatic discovery and creating a feed
+
+- The **Podcast feed** list is fetched from PodcastPal every time the Publish page opens, so a feed created anywhere (PodcastPal's dashboard, or here) is there immediately. PodcastPal enforces ownership again on every publish.
+- If PodcastPal allows it, the list ends with **Create new feed…**. Enter a name, optional description and retention days (default 30) and press **Create feed**. *All recurring* is always off for a feed created here (change it in PodcastPal if you want). Creating a feed **does not publish**: the page reloads with your episode title, description and release settings intact and the new feed selected, and you must tick the link-access approval and press **Publish** as a separate step.
+- A double-click, page resubmit or timeout can't create two feeds (each form carries a one-time creation ID; PodcastPal replays the same feed). If a feed with that name already exists you're told to pick it instead.
+- Feed creation is available only to the allowlisted publisher accounts (same gate as publishing) and only when PodcastPal has opted in (`PODCASTPAL_INTEGRATION_ALLOW_FEED_CREATION`); there is **no new converter variable**.
 
 ## Access model (confirmed)
 

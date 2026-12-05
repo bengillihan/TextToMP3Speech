@@ -48,13 +48,20 @@ class FakePodcastPal:
     """Mimics the PodcastPal integration API, including idempotency."""
     def __init__(self):
         self.episodes, self.posts, self.down = {}, [], False
+        self.feeds = [{'id': 7, 'name': 'Test Feed'}, {'id': 8, 'name': 'Other Feed'}]
+        self.can_create = True
+        self.feed_creations = {}       # creation_id -> feed
+        self.feed_posts = []           # every create-feed request body
+        self.feed_down = False         # simulate a timeout on feed creation
 
     def get(self, url, headers=None, timeout=None):
         assert headers['Authorization'].startswith('Bearer ')
-        return FakeResponse(200, {'feeds': [{'id': 7, 'name': 'Test Feed'}, {'id': 8, 'name': 'Other Feed'}]})
+        return FakeResponse(200, {'feeds': list(self.feeds), 'mode': 'all_owned', 'can_create_feeds': self.can_create})
 
     def post(self, url, json=None, headers=None, timeout=None):
         import requests
+        if url.endswith('/feeds'):
+            return self._create_feed(json, requests)
         self.posts.append(json)
         if self.down:
             raise requests.ConnectionError('down')
@@ -65,6 +72,23 @@ class FakePodcastPal:
                   publishing_id=json['publishing_id'])
         self.episodes[json['publishing_id']] = ep
         return FakeResponse(201, {'created': True, 'episode': ep})
+
+    def _create_feed(self, body, requests):
+        self.feed_posts.append(body)
+        if not self.can_create:
+            return FakeResponse(403, {'message': 'disabled'})
+        feed = self.feed_creations.get(body['creation_id'])
+        if feed:
+            return FakeResponse(200, {'created': False, 'feed': feed})
+        if any(f['name'].lower() == body['name'].lower() for f in self.feeds):
+            return FakeResponse(409, {'message': 'exists'})
+        feed = dict(id=100 + len(self.feeds), name=body['name'], retention_period=body['retention_period'],
+                    all_recurring=body['all_recurring'], rss_url='https://pp.example.test/feed/x/rss')
+        self.feed_creations[body['creation_id']] = feed
+        self.feeds.append({'id': feed['id'], 'name': feed['name']})
+        if self.feed_down:   # the server saved it, but the response never reached us
+            raise requests.ConnectionError('timeout')
+        return FakeResponse(201, {'created': True, 'feed': feed})
 
 
 @unittest.skipUnless(TEST_DB, 'TEST_DATABASE_URL not set')
@@ -241,6 +265,141 @@ class PublishTests(unittest.TestCase):
             self.pub.parse_pacific_local('2026-03-08T02:30')   # spring-forward gap
         with self.assertRaises(ValueError):
             self.pub.parse_pacific_local('2026-11-01T01:30')   # fall-back ambiguity
+
+    # -- feed discovery and creation ---------------------------------------
+    def get_form(self):
+        return self.client.get(f'/conversion/{self.conv.uuid}/publish').get_data(as_text=True)
+
+    def creation_id_from(self, html):
+        import re
+        return re.search(r'name="feed_creation_id"[^>]*value="([0-9a-f-]{36})"|value="([0-9a-f-]{36})"[^>]*name="feed_creation_id"', html).group(1) or None
+
+    def create_feed_post(self, creation_id, **kw):
+        data = self.form(feed_id='0', action='create_feed', new_feed_name='Advent Companion',
+                         new_feed_description='Daily Advent readings', new_feed_retention='30',
+                         feed_creation_id=creation_id, title='Dec 1 reading', description='Isaiah 1',
+                         release_mode='schedule', release_at='2099-12-01T06:00', approve_public='y')
+        data.update(kw)
+        return self.client.post(f'/conversion/{self.conv.uuid}/publish', data={k: v for k, v in data.items() if v is not None})
+
+    def test_feed_list_is_refreshed_every_time_the_form_opens(self):
+        self.assertNotIn('Made Elsewhere', self.get_form())
+        self.pp.feeds.append({'id': 9, 'name': 'Made Elsewhere'})       # created directly in PodcastPal
+        self.assertIn('Made Elsewhere', self.get_form())                # no restart, no config change
+
+    def test_create_option_only_shown_when_podcastpal_allows_it(self):
+        self.assertIn('Create new feed', self.get_form())
+        self.pp.can_create = False
+        html = self.get_form()
+        self.assertNotIn('Create new feed', html)
+        self.assertNotIn('id="create-feed-submit"', html)
+
+    def test_create_feed_keeps_episode_fields_selects_feed_and_does_not_publish(self):
+        cid = self.creation_id_from(self.get_form())
+        r = self.create_feed_post(cid)
+        html = r.get_data(as_text=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('Created feed', html)
+        self.assertIn('Nothing is published yet', html)
+        # nothing was uploaded, registered, or recorded
+        self.assertEqual((self.r2.uploads, self.pp.posts, self.publications()), (0, [], []))
+        # exactly one create request, with safe defaults
+        (sent,) = self.pp.feed_posts
+        self.assertEqual((sent['name'], sent['retention_period'], sent['all_recurring']), ('Advent Companion', 30, False))
+        self.assertEqual(sent['creation_id'], cid)
+        # the user's episode settings survive the round trip
+        self.assertIn('Dec 1 reading', html)
+        self.assertIn('Isaiah 1', html)
+        self.assertIn('2099-12-01T06:00', html)
+        self.assertIn('value="schedule" checked', html)
+        # new feed is selected; approval must be given again
+        new_id = self.pp.feeds[-1]['id']
+        self.assertRegex(html, r'<option selected value="%d">Advent Companion' % new_id)
+        self.assertNotIn('name="approve_public" type="checkbox" value="y" checked', html)
+        self.assertNotIn('approve_public" checked', html)
+
+    def test_publish_after_creating_is_a_separate_confirmation(self):
+        cid = self.creation_id_from(self.get_form())
+        self.create_feed_post(cid)
+        new_id = self.pp.feeds[-1]['id']
+        # publishing without re-approving is refused
+        r = self.client.post(f'/conversion/{self.conv.uuid}/publish',
+                             data=self.form(feed_id=str(new_id), approve_public=None), follow_redirects=True)
+        self.assertEqual((self.r2.uploads, self.pp.posts), (0, []))
+        # explicit approval + Publish works against the new feed
+        r = self.client.post(f'/conversion/{self.conv.uuid}/publish',
+                             data=self.form(feed_id=str(new_id)), follow_redirects=True)
+        self.assertIn('Saved in PodcastPal', r.get_data(as_text=True))
+        self.assertEqual(self.pp.posts[0]['feed_id'], new_id)
+
+    def test_publish_with_create_option_selected_is_rejected(self):
+        r = self.client.post(f'/conversion/{self.conv.uuid}/publish', data=self.form(feed_id='0'))
+        self.assertIn('Create the feed first', r.get_data(as_text=True))
+        self.assertEqual((self.r2.uploads, self.pp.posts, self.pp.feed_posts), (0, [], []))
+
+    def test_double_click_and_retry_never_create_two_feeds(self):
+        cid = self.creation_id_from(self.get_form())
+        before = len(self.pp.feeds)
+        self.create_feed_post(cid)
+        self.create_feed_post(cid)                    # double-click / resubmit of the same page
+        self.assertEqual(len(self.pp.feeds), before + 1)
+        self.assertEqual(len({p['creation_id'] for p in self.pp.feed_posts}), 1)
+
+    def test_timeout_then_retry_with_same_id_yields_one_feed(self):
+        cid = self.creation_id_from(self.get_form())
+        before = len(self.pp.feeds)
+        self.pp.feed_down = True                      # PodcastPal saved it; the response was lost
+        r = self.create_feed_post(cid)
+        self.assertIn('safe to press Create feed again', r.get_data(as_text=True))
+        self.pp.feed_down = False
+        r = self.create_feed_post(cid)
+        self.assertIn('already exists from this request', r.get_data(as_text=True))
+        self.assertEqual(len(self.pp.feeds), before + 1)
+
+    def test_creation_id_rotates_after_success(self):
+        cid = self.creation_id_from(self.get_form())
+        html = self.create_feed_post(cid).get_data(as_text=True)
+        self.assertNotEqual(self.creation_id_from(html), cid)
+
+    def test_duplicate_name_is_reported_not_created(self):
+        r = self.create_feed_post(str(uuidlib.uuid4()), new_feed_name='test feed')
+        self.assertIn('already exists in PodcastPal', r.get_data(as_text=True))
+        self.assertEqual(len(self.pp.feeds), 2)
+
+    def test_create_feed_validation_makes_no_podcastpal_call(self):
+        cid = str(uuidlib.uuid4())
+        for override in (dict(new_feed_name=''), dict(new_feed_name='   '), dict(new_feed_name='x' * 201),
+                         dict(new_feed_retention='0'), dict(new_feed_retention='-5'),
+                         dict(new_feed_retention='abc'), dict(new_feed_retention='3651'), dict(new_feed_retention=''),
+                         dict(feed_creation_id='short')):
+            with self.subTest(override=override):
+                r = self.create_feed_post(cid, **override)
+                self.assertEqual(r.status_code, 200)           # re-rendered with errors, not a 500
+                body = r.get_data(as_text=True)
+                self.assertTrue('is-invalid' in body or 'out of date' in body)   # user always sees why
+        self.assertEqual(self.pp.feed_posts, [])
+
+    def test_create_feed_blocked_when_podcastpal_disallows_it(self):
+        self.pp.can_create = False
+        r = self.create_feed_post(str(uuidlib.uuid4()))
+        self.assertIn('not enabled', r.get_data(as_text=True))
+        self.assertEqual(self.pp.feed_posts, [])
+
+    def test_creating_a_feed_requires_the_publisher_allowlist(self):
+        self.login(self.stranger)
+        r = self.client.post(f'/conversion/{self.conv.uuid}/publish',
+                             data=self.form(feed_id='0', action='create_feed', new_feed_name='Sneaky',
+                                            feed_creation_id=str(uuidlib.uuid4())), follow_redirects=True)
+        self.assertIn('not enabled for this account', r.get_data(as_text=True))
+        self.assertEqual(self.pp.feed_posts, [])
+
+    def test_feed_id_not_in_podcastpal_list_is_rejected_by_the_form(self):
+        r = self.client.post(f'/conversion/{self.conv.uuid}/publish', data=self.form(feed_id='4242'))
+        self.assertEqual((self.r2.uploads, self.pp.posts), (0, []))
+
+    def test_feed_creation_never_sends_all_recurring_on(self):
+        self.create_feed_post(self.creation_id_from(self.get_form()), all_recurring='y')
+        self.assertFalse(self.pp.feed_posts[0]['all_recurring'])
 
     # -- access control ----------------------------------------------------
     def test_requires_explicit_link_approval(self):

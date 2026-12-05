@@ -1,6 +1,8 @@
 from flask_wtf import FlaskForm
 from wtforms import (
     BooleanField,
+    HiddenField,
+    IntegerField,
     PasswordField,
     RadioField,
     SelectField,
@@ -8,7 +10,7 @@ from wtforms import (
     SubmitField,
     TextAreaField,
 )
-from wtforms.validators import DataRequired, Email, EqualTo, ValidationError, Length
+from wtforms.validators import DataRequired, Email, EqualTo, InputRequired, Length, NumberRange, Optional, ValidationError
 from models import (
     DEFAULT_CONVERSION_RETENTION_DAYS,
     RETENTION_POLICY_CHOICES,
@@ -80,7 +82,8 @@ class PodcastPublishForm(FlaskForm):
     """
     title = StringField('Episode title', validators=[DataRequired(), Length(max=200)])
     description = TextAreaField('Description', validators=[Length(max=4000)])
-    feed_id = SelectField('Podcast feed', coerce=int, validators=[DataRequired()])
+    # 0 is the "Create new feed..." sentinel; real feed ids are positive.
+    feed_id = SelectField('Podcast feed', coerce=int, validators=[InputRequired()])
     release_mode = RadioField(
         'Release',
         choices=[('now', 'Publish now'), ('schedule', 'Schedule')],
@@ -89,11 +92,28 @@ class PodcastPublishForm(FlaskForm):
     )
     release_at = StringField('Release date and time (Pacific)')
     is_recurring = BooleanField('Repeat annually')
+    # Only used by the "Create new feed..." option. Creating a feed never publishes.
+    new_feed_name = StringField('Feed name', validators=[Length(max=200)])
+    new_feed_description = TextAreaField('Feed description', validators=[Length(max=4000)])
+    new_feed_retention = IntegerField('Keep episodes in the feed for (days)', default=30,
+                                      validators=[Optional(), NumberRange(min=1, max=3650)])
+    feed_creation_id = HiddenField()
+    action = HiddenField(default='publish')
     approve_public = BooleanField(
         'I approve making this audio available to anyone with its link',
         validators=[DataRequired(message='Approve link access to publish this audio.')],
     )
     submit = SubmitField('Publish')
+
+
+class PodcastFeedCreateForm(FlaskForm):
+    """Validates only the new-feed fields (plus CSRF) so creating a feed doesn't
+    require the episode's release or approval fields."""
+    new_feed_name = StringField('Feed name', validators=[DataRequired(), Length(max=200)])
+    new_feed_description = TextAreaField('Feed description', validators=[Length(max=4000)])
+    new_feed_retention = IntegerField('Keep episodes in the feed for (days)', default=30,
+                                      validators=[InputRequired(), NumberRange(min=1, max=3650)])
+    feed_creation_id = HiddenField(validators=[DataRequired(), Length(min=36, max=36)])
 
 
 class PodcastRetryForm(FlaskForm):
