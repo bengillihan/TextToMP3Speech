@@ -4,6 +4,8 @@ From **My Conversions**, a completed conversion has **Publish to Podcast**: prev
 
 **Off by default.** Nothing is shown or callable until `PODCAST_PUBLISHING_ENABLED=true` *and* every required variable below is set *and* the signed-in email is in `PODCAST_PUBLISHER_EMAILS`.
 
+> **Rollout rule for the pilot:** enable publishing **only in staging**, restrict PodcastPal to the **throwaway feed** (`PODCASTPAL_INTEGRATION_FEED_IDS=<that feed's id>`), and **leave production off** (`PODCAST_PUBLISHING_ENABLED` unset/false on the production converter, and `PODCASTPAL_INTEGRATION_TOKEN` unset on production PodcastPal so its API returns 503). Production is switched on only after the pilot passes and you say so.
+
 ## How it works
 
 1. The form creates a `podcast_publication` row first (fresh `publishing_id` UUID, fixed release time, stable object key `podcasts/<publishing_id>.mp3`).
@@ -36,24 +38,27 @@ PodcastPal: `PODCASTPAL_INTEGRATION_TOKEN`, `PODCASTPAL_INTEGRATION_USER_EMAIL`,
 
 New table `podcast_publication` (no existing table changes). Created automatically at startup by `ensure_database_schema()` even with `AUTO_CREATE_TABLES=false`; or run `python -m flask --app main ensure-db-schema`.
 
-## Access model — decision for you
+## Access model (confirmed)
 
-Podcast apps fetch audio with no login, so published audio must be reachable by anyone holding the link. The design assumes:
+These episodes don't need to be private. Audio is served from a **dedicated R2 bucket** at a **stable custom-domain URL** (`R2_MEDIA_BASE_URL`), with plain URLs in the RSS: no signed URLs, no private playback layer. Do not enable the bucket's `r2.dev` URL, and keep other files out of the bucket (a custom domain exposes every object in it). The publisher allowlist, the feature flag, and the per-publish *"anyone with the link"* checkbox stay. No unpublish/delete UI for the pilot.
 
-- A **dedicated R2 bucket** used only for podcast audio, reachable **only through a custom domain** (`audio.<your-domain>`). Do **not** enable the bucket's `r2.dev` public URL and do not put other files in the bucket — a custom domain exposes every object in it.
-- Object keys are random UUIDs (not guessable, but **not secret** once in an RSS feed).
-- Each publish requires ticking *"I approve making this audio available to anyone with its link"*.
-- RSS enclosures use the plain stable URL, never expiring signed URLs.
+## Annual episodes and feed hygiene
 
-If you'd rather have a different model (e.g. signed URLs, Cloudflare Access), tell me before the pilot; leave `PODCAST_PUBLISHING_ENABLED` off until then. Not built: unpublishing/deleting R2 objects from the UI.
+- **One record, one MP3.** *Repeat annually* creates a single PodcastPal episode pointing at a single R2 object. Each year's occurrence is computed from that record's stored month/day/time (Pacific wall time); nothing is re-uploaded, re-registered, or duplicated.
+- **Before the release**, the feed shows only the prior occurrence (previous year's date and GUID `episode_<id>_<prev year>`). **At the first hourly refresh after the release**, it shows only the new occurrence (`episode_<id>_<year>`). There is never more than one item for the episode.
+- **Ordinary episodes** keep the feed's existing retention window (`retention_period`, default 90 days) and simply drop out of the RSS when they age past it. Aging out never deletes the PodcastPal row or the R2 audio. Annual episodes ignore retention by design.
+- Existing feed URLs, episode IDs, and Dropbox links are untouched.
+- **Pilot feed must have "all recurring" off.** A feed with `all_recurring` on treats *every* episode as annual (so nothing ages out). New feeds default to off; confirm it on the throwaway feed.
+- The feed refreshes at the top of each hour, which is fine: a 10:30 release appears at 11:00.
 
 ## Pilot checklist (non-production feed only)
 
-Prerequisites: a throwaway PodcastPal feed (e.g. "ZZ Pilot") whose ID is the only value in `PODCASTPAL_INTEGRATION_FEED_IDS`; a pilot bucket + `audio.` hostname; both apps deployed from the feature branches to a **staging** service or run locally. Subscribe a podcast app to the pilot feed's RSS URL.
+Prerequisites: a throwaway PodcastPal feed (e.g. "ZZ Pilot", retention 30 days, *all recurring* off) whose ID is the only value in `PODCASTPAL_INTEGRATION_FEED_IDS`; a pilot bucket + `audio.` hostname; both apps deployed from the feature branches to a **staging** service or run locally. Production services stay untouched. Subscribe a podcast app to the pilot feed's RSS URL.
 
 1. **Publish now.** Convert short text → preview → Publish to Podcast → pick the pilot feed → *Publish now*. Expect "Saved in PodcastPal". Within the feed's cache window (invalidated immediately on save; fetch `/feed/<slug>/rss` to confirm) the item appears with `pubDate` ≈ now in `-0700`/`-0800`.
 2. **Future release (Pacific).** Schedule for ~2 hours ahead in Pacific time. Dashboard shows that wall-clock time; item is absent from RSS now and appears at the first hourly refresh after the time (feeds refresh at the top of each hour — a 10:30 release appears at 11:00). Repeat once with a date after the next DST change to confirm the offset flips.
-3. **Annual repeat.** Publish with *Repeat annually* and a release time just before now → item listed with GUID `episode_<id>_<this year>`. In PodcastPal's feed page the stored date is the anchor; set a second one a few days ahead and confirm it shows last year's occurrence until its time (existing behavior).
+3. **Annual repeat.** Publish with *Repeat annually*, scheduled a couple of hours ahead, using the throwaway feed. Confirm there is exactly one PodcastPal episode and one R2 object. Before the release the feed shows a single item (last year's date, GUID `episode_<id>_<last year>`); after the first hourly refresh past the release it shows a single item (today's date, GUID `episode_<id>_<this year>`) with the **same** enclosure URL and length. (Edit nothing in between; the year change is automatic.)
+   *Ordinary aging:* an ordinary episode dated older than the feed's retention window is absent from the RSS, but its row and R2 object remain.
 4. **Upload OK, registration fails, retry.** Temporarily set the converter's `PODCASTPAL_API_TOKEN` to a wrong value (or `PODCASTPAL_BASE_URL` to an unreachable host), publish. Expect a red error and the card "Uploaded, not yet saved". Restore the variable, restart, click **Retry**. Verify: exactly one object in the R2 bucket for that conversion, exactly one episode in PodcastPal, no new TTS run (OpenAI usage unchanged). Optionally delete the local MP3 before retrying — retry still succeeds.
 5. **Accurate enclosure size.** `curl -sI https://audio.<domain>/podcasts/<id>.mp3 | grep -i content-length` must equal `<enclosure length="…">` in the RSS and `ls -l` of the downloaded MP3.
 6. **HEAD and byte ranges.**
@@ -67,4 +72,4 @@ Prerequisites: a throwaway PodcastPal feed (e.g. "ZZ Pilot") whose ID is the onl
 7. **Dropbox episodes unaffected.** Open an existing Dropbox-based feed's RSS before and after deploying PodcastPal: items, GUIDs, enclosure URLs and lengths unchanged; play one. (Use a copy of production data or the staging DB for the pilot; the migration only adds a nullable column.)
 8. **Guard rails.** Wrong/absent bearer token → 401; a feed ID outside the allowlist → 404; a `media_url` on another host → 400.
 
-Automated tests: converter `TEST_DATABASE_URL=… python -m unittest test_podcast_publish`; PodcastPal `TEST_DATABASE_URL=… python -m unittest tests.test_integration_api`. Both need a throwaway Postgres.
+Automated coverage of the above (annual rollover, aging, retry, no duplicates, Dropbox untouched) lives in PodcastPal `tests/test_feed_lifecycle.py` and `tests/test_integration_api.py`, and the converter's `test_podcast_publish.py`. Run: converter `TEST_DATABASE_URL=… python -m unittest test_podcast_publish`; PodcastPal `TEST_DATABASE_URL=… python -m unittest tests.test_integration_api tests.test_feed_lifecycle`. Both need a throwaway Postgres (never production).

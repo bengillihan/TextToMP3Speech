@@ -42,7 +42,7 @@ Increase `WEB_CONCURRENCY` only if request traffic needs it. Each extra worker a
 
 ## Podcast Publishing (optional, off by default)
 
-One-click publishing to PodcastPal via Cloudflare R2. Set these only when you are ready to pilot; see [PODCAST_PUBLISHING.md](PODCAST_PUBLISHING.md) for the access model and test plan.
+One-click publishing to PodcastPal via Cloudflare R2. Set these **only on a staging service** for the pilot (restricted to the throwaway feed); leave them unset in production until the pilot passes; see [PODCAST_PUBLISHING.md](PODCAST_PUBLISHING.md) for the access model and test plan.
 
 - `PODCAST_PUBLISHING_ENABLED`: `true` enables the feature (default off)
 - `PODCAST_PUBLISHER_EMAILS`: comma-separated emails allowed to publish (required; any Google account can otherwise sign in)
