@@ -160,3 +160,56 @@ class APILog(db.Model):
     
     def __repr__(self):
         return f'<APILog {self.type}: {self.message[:30]}...>'
+
+
+PUBLICATION_STATUS_UPLOADED = 'uploaded'      # MP3 is in R2, episode not yet saved in PodcastPal
+PUBLICATION_STATUS_PUBLISHED = 'published'    # PodcastPal confirmed it saved the episode
+
+
+class PodcastPublication(db.Model):
+    """One MP3 published (or being published) to one PodcastPal feed.
+
+    Deliberately has no foreign key to Conversion: the published audio lives in
+    R2 and the publication record must survive the converter's temporary-file
+    and conversion-retention cleanup.
+    """
+    __table_args__ = (
+        db.UniqueConstraint('conversion_uuid', 'feed_id', name='uq_publication_conversion_feed'),
+        db.Index('ix_podcast_publication_user_id', 'user_id'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    publishing_id = db.Column(db.String(36), nullable=False, unique=True,
+                              default=lambda: str(uuid.uuid4()))
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    conversion_uuid = db.Column(db.String(36), nullable=False)
+    feed_id = db.Column(db.Integer, nullable=False)
+    feed_name = db.Column(db.String(200), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, nullable=False, default='')
+    release_at_utc = db.Column(db.DateTime, nullable=False)  # naive UTC; fixed at first submit
+    is_scheduled = db.Column(db.Boolean, nullable=False, default=False)
+    is_recurring = db.Column(db.Boolean, nullable=False, default=False)
+    object_key = db.Column(db.String(512), nullable=False)
+    media_url = db.Column(db.String(500), nullable=False)
+    file_size = db.Column(db.BigInteger, nullable=True)
+    uploaded_at = db.Column(db.DateTime, nullable=True)
+    registered_at = db.Column(db.DateTime, nullable=True)
+    podcastpal_episode_id = db.Column(db.Integer, nullable=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    @property
+    def status(self):
+        if self.registered_at:
+            return PUBLICATION_STATUS_PUBLISHED
+        return PUBLICATION_STATUS_UPLOADED if self.uploaded_at else 'pending'
+
+    @property
+    def is_published(self):
+        return self.registered_at is not None
+
+    def __repr__(self):
+        return f'<PodcastPublication {self.publishing_id} {self.status}>'

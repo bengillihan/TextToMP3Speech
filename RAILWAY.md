@@ -40,6 +40,19 @@ Increase `WEB_CONCURRENCY` only if request traffic needs it. Each extra worker a
 - `DIAGNOSTICS_ENABLED`: Set to `true` only when diagnostics are needed.
 - `DIAGNOSTIC_ADMIN_EMAILS`: Comma-separated admin emails allowed to use diagnostics.
 
+## Podcast Publishing (optional, off by default)
+
+One-click publishing to PodcastPal via Cloudflare R2. Set these only when you are ready to pilot; see [PODCAST_PUBLISHING.md](PODCAST_PUBLISHING.md) for the access model and test plan.
+
+- `PODCAST_PUBLISHING_ENABLED`: `true` enables the feature (default off)
+- `PODCAST_PUBLISHER_EMAILS`: comma-separated emails allowed to publish (required; any Google account can otherwise sign in)
+- `PODCASTPAL_BASE_URL`, `PODCASTPAL_API_TOKEN`: PodcastPal integration API location and bearer token
+- `R2_ACCOUNT_ID` (or `R2_ENDPOINT_URL`), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`: R2 write credentials (server-side only)
+- `R2_MEDIA_BASE_URL`: stable public audio hostname, e.g. `https://audio.example.com`
+- `R2_KEY_PREFIX`: optional, defaults to `podcasts`
+
+The `podcast_publication` table is created by the startup schema check (or `python -m flask --app main ensure-db-schema`). Published audio lives in R2 and is not touched by `cleanup-conversions`.
+
 ## Scheduled Cleanup
 
 Run this command from a Railway cron/scheduled job, typically once per day:

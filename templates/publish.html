@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+
+{% block title %}Publish to Podcast - Text to Speech Converter{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h1 class="mb-3">Publish to Podcast</h1>
+        <p class="text-muted">Publishes the MP3 you already generated &mdash; no new text-to-speech conversion is run.</p>
+
+        <div class="card mb-4">
+            <div class="card-body">
+                <h5 class="card-title text-truncate" title="{{ conversion.title }}">{{ conversion.title }}</h5>
+                <audio controls preload="metadata" class="w-100" src="{{ url_for('conversion_audio', uuid=conversion.uuid) }}">
+                    Your browser does not support the audio element.
+                </audio>
+            </div>
+        </div>
+
+        {% if existing %}
+        <div class="card mb-4">
+            <div class="card-header">Already sent to PodcastPal</div>
+            <ul class="list-group list-group-flush">
+                {% for pub in existing %}
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    <span>
+                        <strong>{{ pub.feed_name }}</strong> &mdash; {{ pub.title }}
+                        {% if pub.is_published %}
+                        <span class="badge bg-success ms-2">Saved in PodcastPal</span>
+                        {% else %}
+                        <span class="badge bg-warning text-dark ms-2">Uploaded, not yet saved</span>
+                        {% endif %}
+                    </span>
+                    {% if not pub.is_published %}
+                    <form method="POST" action="{{ url_for('retry_podcast_publication', publishing_id=pub.publishing_id) }}">
+                        {{ retry_form.csrf_token }}
+                        <button type="submit" class="btn btn-sm btn-warning">Retry</button>
+                    </form>
+                    {% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+
+        {% if feeds_error %}
+        <div class="alert alert-danger">{{ feeds_error }}</div>
+        {% elif not form.feed_id.choices %}
+        <div class="alert alert-warning">PodcastPal has no feeds this integration may publish to.</div>
+        {% else %}
+        <form method="POST" novalidate>
+            {{ form.hidden_tag() }}
+
+            <div class="mb-3">
+                {{ form.title.label(class="form-label") }}
+                {{ form.title(class="form-control" + (" is-invalid" if form.title.errors else ""), maxlength=200) }}
+                {% for e in form.title.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+            </div>
+
+            <div class="mb-3">
+                {{ form.description.label(class="form-label") }}
+                {{ form.description(class="form-control", rows=4, maxlength=4000) }}
+                {% for e in form.description.errors %}<div class="text-danger small">{{ e }}</div>{% endfor %}
+            </div>
+
+            <div class="mb-3">
+                {{ form.feed_id.label(class="form-label") }}
+                {{ form.feed_id(class="form-select") }}
+            </div>
+
+            <div class="mb-3">
+                <label class="form-label d-block">{{ form.release_mode.label.text }}</label>
+                {% for value, label in form.release_mode.choices %}
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="radio" name="release_mode" id="release_mode_{{ value }}"
+                           value="{{ value }}" {% if form.release_mode.data == value %}checked{% endif %}>
+                    <label class="form-check-label" for="release_mode_{{ value }}">{{ label }}</label>
+                </div>
+                {% endfor %}
+            </div>
+
+            <div class="mb-3" id="schedule-fields">
+                {{ form.release_at.label(class="form-label") }}
+                {{ form.release_at(class="form-control" + (" is-invalid" if form.release_at.errors else ""), type="datetime-local") }}
+                <div class="form-text">Times are America/Los_Angeles (Pacific). PodcastPal refreshes feeds hourly, so a scheduled episode appears at the first refresh after this time.</div>
+                {% for e in form.release_at.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+            </div>
+
+            <div class="form-check mb-3">
+                {{ form.is_recurring(class="form-check-input") }}
+                {{ form.is_recurring.label(class="form-check-label") }}
+                <div class="form-text">Re-releases on the same date and time every year, using PodcastPal's annual repeat.</div>
+            </div>
+
+            <div class="form-check mb-4">
+                {{ form.approve_public(class="form-check-input" + (" is-invalid" if form.approve_public.errors else "")) }}
+                {{ form.approve_public.label(class="form-check-label") }}
+                {% for e in form.approve_public.errors %}<div class="invalid-feedback">{{ e }}</div>{% endfor %}
+                <div class="form-text">Podcast apps need an unauthenticated link, so anyone who has the link can listen.</div>
+            </div>
+
+            <button type="submit" class="btn btn-primary" id="publish-submit">
+                <i class="fas fa-podcast"></i> Publish
+            </button>
+            <a href="{{ url_for('conversions') }}" class="btn btn-outline-secondary">Cancel</a>
+        </form>
+        {% endif %}
+    </div>
+</div>
+
+<script>
+(function () {
+    var radios = document.querySelectorAll('input[name="release_mode"]');
+    var fields = document.getElementById('schedule-fields');
+    var submit = document.getElementById('publish-submit');
+    if (!fields) { return; }
+    function sync() {
+        var scheduled = document.getElementById('release_mode_schedule').checked;
+        fields.style.display = scheduled ? '' : 'none';
+        if (submit) { submit.innerHTML = '<i class="fas fa-podcast"></i> ' + (scheduled ? 'Schedule' : 'Publish now'); }
+    }
+    radios.forEach(function (r) { r.addEventListener('change', sync); });
+    sync();
+    var form = fields.closest('form');
+    if (form) { form.addEventListener('submit', function () { if (submit) { submit.disabled = true; submit.textContent = 'Uploading…'; } }); }
+})();
+</script>
+{% endblock %}

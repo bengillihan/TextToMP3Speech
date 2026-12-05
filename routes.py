@@ -13,13 +13,14 @@ from sqlalchemy.orm import defer, with_expression
 from urllib.parse import urlparse
 
 from app import app, db
-from forms import LoginForm, RegistrationForm, ConversionForm
+from forms import LoginForm, RegistrationForm, ConversionForm, PodcastPublishForm, PodcastRetryForm
 from models import (
     RETENTION_POLICY_CHOICES,
     User,
     Conversion,
     ConversionMetrics,
     APILog,
+    PodcastPublication,
     normalize_tts_model,
     retention_settings_from_policy,
 )
@@ -33,6 +34,9 @@ from utils import (
     requeue_stale_processing_conversions,
 )
 from timezone_utils import format_seattle_time
+import uuid as uuid_module
+import podcast_publisher
+from sqlalchemy.exc import IntegrityError
 
 logger = logging.getLogger(__name__)
 
@@ -278,10 +282,22 @@ def conversions():
         with_expression(Conversion.text_length, func.length(Conversion.text)),
         with_expression(Conversion.text_preview, func.substr(Conversion.text, 1, 100)),
     ).order_by(Conversion.created_at.desc()).all()
+    can_publish = podcast_publisher.publishing_available_for(current_user)
+    publications = {}
+    if can_publish:
+        publications = {
+            pub.conversion_uuid: pub
+            for pub in PodcastPublication.query.filter_by(user_id=current_user.id).all()
+        }
     # Pass the format_seattle_time utility to the template
     return render_template('conversions.html', 
                           title='My Conversions', 
                           conversions=user_conversions,
+                          can_publish=can_publish,
+                          now_utc_naive=podcast_publisher.now_utc(),
+                          publications=publications,
+                          retry_form=PodcastRetryForm(),
+                          utc_to_pacific=podcast_publisher.utc_naive_to_pacific,
                           retention_policy_choices=RETENTION_POLICY_CHOICES,
                           format_seattle_time=format_seattle_time)
 
@@ -407,6 +423,179 @@ def download_conversion(uuid):
         as_attachment=True,
         download_name=f"{conversion.title.replace(' ', '_')}.mp3"
     )
+
+
+def _owned_completed_conversion_or_redirect(uuid):
+    """Return (conversion, None) or (None, redirect response)."""
+    conversion = Conversion.query.filter_by(uuid=uuid).first_or_404()
+    if conversion.user_id != current_user.id:
+        flash('You do not have permission to publish this conversion', 'danger')
+        return None, redirect(url_for('conversions'))
+    if conversion.status != 'completed' or not conversion.file_path:
+        flash('This conversion is not ready to publish yet', 'warning')
+        return None, redirect(url_for('conversions'))
+    return conversion, None
+
+
+def _publishing_gate():
+    """Redirect response if the current user may not publish, else None."""
+    if not podcast_publisher.publishing_available_for(current_user):
+        flash('Podcast publishing is not enabled for this account.', 'warning')
+        return redirect(url_for('conversions'))
+    return None
+
+
+@app.route('/conversion/<uuid>/audio')
+@login_required
+def conversion_audio(uuid):
+    """Inline MP3 for in-browser preview (supports HTTP range requests)."""
+    conversion = Conversion.query.filter_by(uuid=uuid).first_or_404()
+    if conversion.user_id != current_user.id:
+        return jsonify({'error': 'Unauthorized'}), 403
+    if conversion.status != 'completed' or not conversion.file_path or not os.path.exists(conversion.file_path):
+        return jsonify({'error': 'Audio not available'}), 404
+    return send_file(conversion.file_path, mimetype='audio/mpeg', conditional=True)
+
+
+@app.route('/conversion/<uuid>/publish', methods=['GET', 'POST'])
+@login_required
+def publish_conversion(uuid):
+    gate = _publishing_gate()
+    if gate:
+        return gate
+    conversion, early = _owned_completed_conversion_or_redirect(uuid)
+    if early:
+        return early
+
+    existing = PodcastPublication.query.filter_by(conversion_uuid=conversion.uuid).all()
+
+    try:
+        feeds = podcast_publisher.list_feeds()
+        feeds_error = None
+    except podcast_publisher.PublishError as exc:
+        feeds, feeds_error = [], str(exc)
+
+    form = PodcastPublishForm()
+    form.feed_id.choices = [(f['id'], f['name']) for f in feeds]
+    if request.method == 'GET':
+        form.title.data = conversion.title[:200]
+
+    if form.validate_on_submit() and not feeds_error:
+        scheduled = form.release_mode.data == 'schedule'
+        release_at = podcast_publisher.now_utc()
+        error = None
+        if scheduled:
+            try:
+                release_at = podcast_publisher.parse_pacific_local(form.release_at.data or '')
+            except ValueError as exc:
+                error = str(exc) if 'daylight' in str(exc) else 'Choose a release date and time.'
+            else:
+                if release_at <= podcast_publisher.now_utc():
+                    error = 'A scheduled release must be in the future (Pacific time).'
+        if error:
+            form.release_at.errors.append(error)
+        else:
+            return _submit_publication(conversion, form, feeds, scheduled, release_at)
+
+    return render_template(
+        'publish.html',
+        title='Publish to Podcast',
+        conversion=conversion,
+        form=form,
+        feeds_error=feeds_error,
+        existing=existing,
+        retry_form=PodcastRetryForm(),
+        utc_to_pacific=podcast_publisher.utc_naive_to_pacific,
+    )
+
+
+def _submit_publication(conversion, form, feeds, scheduled, release_at):
+    feed_name = next(f['name'] for f in feeds if f['id'] == form.feed_id.data)
+    publication = PodcastPublication.query.filter_by(
+        conversion_uuid=conversion.uuid, feed_id=form.feed_id.data
+    ).first()
+
+    if publication is None:
+        publication = PodcastPublication(
+            user_id=current_user.id,
+            conversion_uuid=conversion.uuid,
+            feed_id=form.feed_id.data,
+            feed_name=feed_name[:200],
+            title=form.title.data.strip(),
+            description=(form.description.data or '').strip(),
+            release_at_utc=release_at,
+            is_scheduled=scheduled,
+            is_recurring=bool(form.is_recurring.data),
+            object_key='',
+            media_url='',
+        )
+        publication.publishing_id = str(uuid_module.uuid4())
+        publication.object_key = podcast_publisher.make_object_key(publication.publishing_id)
+        publication.media_url = podcast_publisher.media_url_for_key(publication.object_key)
+        db.session.add(publication)
+        try:
+            db.session.commit()  # saved BEFORE any upload so retries reuse the same ids
+        except IntegrityError:
+            # Double-submit raced us; reuse the row that won.
+            db.session.rollback()
+            publication = PodcastPublication.query.filter_by(
+                conversion_uuid=conversion.uuid, feed_id=form.feed_id.data
+            ).first_or_404()
+    elif publication.is_published:
+        flash(f'"{publication.title}" is already published to {publication.feed_name}.', 'info')
+        return redirect(url_for('conversions'))
+    else:
+        flash('A previous attempt for this feed did not finish; continuing it with its original '
+              'title, description and release time.', 'info')
+
+    return _run_publication(publication, conversion.file_path)
+
+
+def _run_publication(publication, audio_path):
+    try:
+        podcast_publisher.publish(publication, audio_path)
+    except podcast_publisher.PublishError as exc:
+        flash(str(exc), 'danger')
+        return redirect(url_for('conversions'))
+    except Exception:
+        db.session.rollback()
+        logger.exception("Unexpected error publishing %s", publication.publishing_id)
+        flash('Unexpected error while publishing. Use Retry to continue; nothing will be duplicated.', 'danger')
+        return redirect(url_for('conversions'))
+
+    when = podcast_publisher.utc_naive_to_pacific(publication.release_at_utc).strftime('%b %d, %Y %I:%M %p %Z')
+    flash(
+        f'Saved in PodcastPal: "{publication.title}" in {publication.feed_name} '
+        + (f'will release {when}.' if publication.is_scheduled else 'is published.'),
+        'success',
+    )
+    return redirect(url_for('conversions'))
+
+
+@app.route('/podcast-publication/<publishing_id>/retry', methods=['POST'])
+@login_required
+def retry_podcast_publication(publishing_id):
+    gate = _publishing_gate()
+    if gate:
+        return gate
+    publication = PodcastPublication.query.filter_by(publishing_id=publishing_id).first_or_404()
+    if publication.user_id != current_user.id:
+        flash('You do not have permission to retry this publication', 'danger')
+        return redirect(url_for('conversions'))
+    if not PodcastRetryForm().validate_on_submit():
+        flash('Your session expired. Please try again.', 'warning')
+        return redirect(url_for('conversions'))
+    if publication.is_published:
+        flash(f'"{publication.title}" is already published.', 'info')
+        return redirect(url_for('conversions'))
+
+    audio_path = None
+    if not publication.uploaded_at:
+        conversion = Conversion.query.filter_by(
+            uuid=publication.conversion_uuid, user_id=current_user.id
+        ).first()
+        audio_path = conversion.file_path if conversion else None
+    return _run_publication(publication, audio_path)
 
 
 @app.route('/conversion/<uuid>/cancel', methods=['POST'])

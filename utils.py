@@ -10,6 +10,7 @@ from models import (
     Conversion,
     ConversionMetrics,
     TTS_MODEL_FAST,
+    PodcastPublication,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,10 @@ def ensure_database_schema():
         return {"changes": [], "tables_ready": False}
 
     changes = []
+    if not inspector.has_table(PodcastPublication.__tablename__):
+        PodcastPublication.__table__.create(db.engine, checkfirst=True)
+        changes.append("created podcast_publication table")
+
     conversion_columns = {
         column["name"] for column in inspector.get_columns("conversion")
     }

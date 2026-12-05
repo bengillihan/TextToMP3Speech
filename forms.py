@@ -1,5 +1,13 @@
 from flask_wtf import FlaskForm
-from wtforms import StringField, PasswordField, SubmitField, TextAreaField, SelectField
+from wtforms import (
+    BooleanField,
+    PasswordField,
+    RadioField,
+    SelectField,
+    StringField,
+    SubmitField,
+    TextAreaField,
+)
 from wtforms.validators import DataRequired, Email, EqualTo, ValidationError, Length
 from models import (
     DEFAULT_CONVERSION_RETENTION_DAYS,
@@ -62,3 +70,32 @@ class ConversionForm(FlaskForm):
         default=str(DEFAULT_CONVERSION_RETENTION_DAYS),
     )
     submit = SubmitField('Convert to Speech')
+
+
+class PodcastPublishForm(FlaskForm):
+    """Publish a finished conversion to a PodcastPal feed.
+
+    Feed choices are loaded from PodcastPal per request (the server enforces
+    which feeds are allowed; this list is only a convenience).
+    """
+    title = StringField('Episode title', validators=[DataRequired(), Length(max=200)])
+    description = TextAreaField('Description', validators=[Length(max=4000)])
+    feed_id = SelectField('Podcast feed', coerce=int, validators=[DataRequired()])
+    release_mode = RadioField(
+        'Release',
+        choices=[('now', 'Publish now'), ('schedule', 'Schedule')],
+        default='now',
+        validators=[DataRequired()],
+    )
+    release_at = StringField('Release date and time (Pacific)')
+    is_recurring = BooleanField('Repeat annually')
+    approve_public = BooleanField(
+        'I approve making this audio available to anyone with its link',
+        validators=[DataRequired(message='Approve link access to publish this audio.')],
+    )
+    submit = SubmitField('Publish')
+
+
+class PodcastRetryForm(FlaskForm):
+    """CSRF-protected button to finish a publication that uploaded but did not register."""
+    submit = SubmitField('Retry')

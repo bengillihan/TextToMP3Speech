@@ -127,6 +127,23 @@ app.config["TTS_MAX_PARALLEL_CHUNKS"] = _env_int(
     maximum=4,
 )
 
+# Podcast publishing (R2 + PodcastPal). Everything is opt-in and off by default.
+app.config["PODCAST_PUBLISHING_ENABLED"] = _env_flag("PODCAST_PUBLISHING_ENABLED", False)
+app.config["PODCAST_PUBLISHER_EMAILS"] = {
+    email.strip().lower()
+    for email in os.environ.get("PODCAST_PUBLISHER_EMAILS", "").split(",")
+    if email.strip()
+}
+app.config["PODCASTPAL_BASE_URL"] = os.environ.get("PODCASTPAL_BASE_URL", "").strip().rstrip("/")
+app.config["PODCASTPAL_API_TOKEN"] = os.environ.get("PODCASTPAL_API_TOKEN", "").strip()
+app.config["R2_ACCOUNT_ID"] = os.environ.get("R2_ACCOUNT_ID", "").strip()
+app.config["R2_ENDPOINT_URL"] = os.environ.get("R2_ENDPOINT_URL", "").strip().rstrip("/")
+app.config["R2_ACCESS_KEY_ID"] = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+app.config["R2_SECRET_ACCESS_KEY"] = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+app.config["R2_BUCKET"] = os.environ.get("R2_BUCKET", "").strip()
+app.config["R2_MEDIA_BASE_URL"] = os.environ.get("R2_MEDIA_BASE_URL", "").strip().rstrip("/")
+app.config["R2_KEY_PREFIX"] = os.environ.get("R2_KEY_PREFIX", "podcasts").strip().strip("/") or "podcasts"
+
 # Initialize the extensions with the app
 db.init_app(app)
 login_manager.init_app(app)

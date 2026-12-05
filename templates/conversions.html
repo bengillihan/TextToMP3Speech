@@ -55,6 +55,12 @@
                     </div>
                 </div>
                 
+                {% if conversion.status == 'completed' %}
+                <div class="mb-3">
+                    <audio controls preload="none" class="w-100" src="{{ url_for('conversion_audio', uuid=conversion.uuid) }}"></audio>
+                </div>
+                {% endif %}
+
                 <div class="text-preview">
                     <h6>Text Preview:</h6>
                     <div class="card bg-dark">
@@ -73,11 +79,40 @@
                     </select>
                     <button type="submit" class="btn btn-outline-secondary btn-sm">Save</button>
                 </form>
+                {% if can_publish and conversion.status == 'completed' %}
+                {% set pub = publications.get(conversion.uuid) %}
+                {% if pub %}
+                <div class="mb-3 small">
+                    <i class="fas fa-podcast"></i>
+                    {% if pub.is_published %}
+                    <span class="badge bg-success">Saved in PodcastPal</span>
+                    {{ pub.feed_name }} &middot;
+                    {{ 'Releases' if pub.is_scheduled and pub.release_at_utc > now_utc_naive else 'Released' }}
+                    {{ utc_to_pacific(pub.release_at_utc).strftime('%b %d, %Y %I:%M %p %Z') }}{% if pub.is_recurring %} &middot; repeats annually{% endif %}
+                    {% else %}
+                    <span class="badge bg-warning text-dark">Uploaded, not yet saved in PodcastPal</span>
+                    {{ pub.feed_name }}
+                    {% if pub.last_error %}<div class="text-danger">{{ pub.last_error }}</div>{% endif %}
+                    <form method="POST" class="mt-2" action="{{ url_for('retry_podcast_publication', publishing_id=pub.publishing_id) }}">
+                        {{ retry_form.csrf_token }}
+                        <button type="submit" class="btn btn-sm btn-warning">Retry (no re-upload)</button>
+                    </form>
+                    {% endif %}
+                </div>
+                {% endif %}
+                {% endif %}
                 <div class="d-flex justify-content-between">
                     {% if conversion.status == 'completed' %}
-                    <a href="{{ url_for('download_conversion', uuid=conversion.uuid) }}" class="btn btn-success download-btn">
-                        <i class="fas fa-download"></i> Download MP3
-                    </a>
+                    <div class="d-flex gap-2">
+                        <a href="{{ url_for('download_conversion', uuid=conversion.uuid) }}" class="btn btn-success download-btn">
+                            <i class="fas fa-download"></i> Download MP3
+                        </a>
+                        {% if can_publish %}
+                        <a href="{{ url_for('publish_conversion', uuid=conversion.uuid) }}" class="btn btn-outline-primary">
+                            <i class="fas fa-podcast"></i> Publish to Podcast
+                        </a>
+                        {% endif %}
+                    </div>
                     {% elif conversion.status in ['pending', 'processing'] %}
                     <button class="btn btn-danger cancel-btn" data-uuid="{{ conversion.uuid }}">
                         <i class="fas fa-times"></i> Cancel
