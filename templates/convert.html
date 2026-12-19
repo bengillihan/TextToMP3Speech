@@ -37,17 +37,6 @@
                     </div>
                     
                     <div class="mb-3">
-                        <label for="tts_model" class="form-label">{{ form.tts_model.label }}</label>
-                        {{ form.tts_model(class="form-select", id="tts_model") }}
-                        {% for error in form.tts_model.errors %}
-                            <div class="text-danger">{{ error }}</div>
-                        {% endfor %}
-                        <div class="form-text">
-                            Fast uses lower latency speech generation. Quality uses the newer model with better voice control.
-                        </div>
-                    </div>
-
-                    <div class="mb-3">
                         <label for="retention_policy" class="form-label">{{ form.retention_policy.label }}</label>
                         {{ form.retention_policy(class="form-select", id="retention_policy") }}
                         {% for error in form.retention_policy.errors %}
@@ -65,7 +54,8 @@
                             <div class="text-danger">{{ error }}</div>
                         {% endfor %}
                         <div class="form-text">
-                            Select the voice that will be used to generate the speech.
+                            New MP3s use OpenAI Realtime. Cedar is the new default; it is not the same voice as Onyx.
+                            Onyx, Fable, and Nova are no longer available for new audio. Existing MP3s are unchanged.
                         </div>
                     </div>
                     
