@@ -14,10 +14,10 @@ from wtforms.validators import DataRequired, Email, EqualTo, InputRequired, Leng
 from models import (
     DEFAULT_CONVERSION_RETENTION_DAYS,
     RETENTION_POLICY_CHOICES,
-    TTS_MODEL_CHOICES,
-    TTS_MODEL_FAST,
     User,
 )
+
+from realtime_tts import DEFAULT_TTS_VOICE, TTS_VOICE_CHOICES, resolve_tts_voice
 
 
 class LoginForm(FlaskForm):
@@ -50,21 +50,20 @@ class ConversionForm(FlaskForm):
         DataRequired(), 
         Length(max=100000, message="Text must be no more than 100,000 characters.")
     ])
-    voice = SelectField('Voice', validators=[DataRequired()], 
-                       choices=[
-                           ('onyx', 'Onyx - Professional and versatile (Default)'),
-                           ('alloy', 'Alloy - Versatile, neutral gender voice'),
-                           ('echo', 'Echo - Deeper, announcer-like voice'),
-                           ('fable', 'Fable - Smooth narrative voice'),
-                           ('nova', 'Nova - Warm and pleasant'),
-                           ('shimmer', 'Shimmer - Clear, bright, and engaging')
-                       ], default='onyx')
-    tts_model = SelectField(
-        'Conversion Mode',
+    voice = SelectField(
+        'Voice',
         validators=[DataRequired()],
-        choices=TTS_MODEL_CHOICES,
-        default=TTS_MODEL_FAST,
+        choices=TTS_VOICE_CHOICES,
+        default=DEFAULT_TTS_VOICE,
+        validate_choice=False,  # Previously opened forms may post a retired voice.
     )
+
+    def validate_voice(self, voice):
+        try:
+            resolve_tts_voice(voice.data)
+        except ValueError as exc:
+            raise ValidationError('Please select a supported voice.') from exc
+
     retention_policy = SelectField(
         'Storage',
         validators=[DataRequired()],

@@ -73,3 +73,26 @@ python -m flask --app main ensure-db-indexes
 ```
 
 Schema additions are also checked at app startup. Indexes keep dashboard, history, progress-log, and cleanup queries cheaper as data grows.
+
+## OpenAI speech migration
+
+New conversions use `gpt-realtime-2.1-mini` over the OpenAI Realtime WebSocket.
+Railway needs outbound WebSocket access to OpenAI, model access for its existing
+`OPENAI_API_KEY`, and FFmpeg with the `libmp3lame` encoder. No new secret or database
+migration is required. The earlier Fast and Quality modes are retained as labels
+on historical recordings only. Previously queued jobs or old forms map Onyx to
+Cedar, Fable to Ballad, and Nova to Marin. These are different voices.
+
+Before approving a production deploy, try a synthetic text conversion in staging:
+check the chosen voice and listen for omitted, repeated, reordered, or added text,
+especially across a chunk boundary. The Realtime model is told to narrate verbatim
+but is not a deterministic speech engine. Check the download plays as MP3. The
+admin-only speech diagnostics use the same provider and encoder. For an explicitly
+authorized live provider smoke test with synthetic text, run:
+
+```sh
+uv run --frozen python smoke_realtime_tts.py /tmp/synthetic-speech.mp3
+```
+
+The smoke script uses the OpenAI API and may incur charges. For local testing with no
+provider use, run `uv run --frozen python -m unittest test_realtime_tts`.

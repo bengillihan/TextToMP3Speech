@@ -1,3 +1,5 @@
+import asyncio
+import tempfile
 import os
 import re
 import time
@@ -24,10 +26,10 @@ from models import (
     ConversionMetrics,
     APILog,
     PodcastPublication,
-    normalize_tts_model,
     retention_settings_from_policy,
 )
 from tts_converter import process_conversion, cancel_conversion
+from realtime_tts import TTS_MODEL, resolve_tts_voice, run_speech_diagnostic
 from utils import (
     claim_stale_pending_conversion_for_restart,
     cleanup_expired_conversions,
@@ -190,13 +192,18 @@ def convert():
                 default_days=app.config.get("CONVERSION_RETENTION_DAYS", 90),
             )
             logger.info(f"Creating new conversion record for user: {current_user.id}, title: {title}")
+            # Previously-open forms can still submit a legacy voice ID.
+            voice = resolve_tts_voice(form.voice.data)
+            if voice != form.voice.data:
+                flash(f"The {form.voice.data.title()} voice has retired. This conversion uses {voice.title()}.",
+                      "warning")
             # Create new conversion record
             conversion = Conversion(
                 user_id=current_user.id,
                 title=title,
                 text=form.text.data,
-                voice=form.voice.data,  # Add the selected voice
-                tts_model=normalize_tts_model(form.tts_model.data),
+                voice=voice,
+                tts_model=TTS_MODEL,
                 keep_forever=keep_forever,
                 retention_days=retention_days,
                 status='pending',
@@ -725,50 +732,25 @@ def internal_error(error):
 @diagnostics_required
 def openai_diagnostic():
     """Admin-only diagnostic endpoint for OpenAI API."""
+    return _speech_diagnostic_response()
+
+
+def _speech_diagnostic_response():
+    api_key = app.config.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        return jsonify({"status": "error", "message": "OpenAI API key is missing"}), 500
     try:
-        from openai import OpenAI
-        # Try to get API key from Flask config first, then fall back to environment
-        api_key = app.config.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        
-        if not api_key:
-            return jsonify({
-                'status': 'error',
-                'message': 'OpenAI API key is missing from both Flask config and environment'
-            }), 500
-            
-        # Create a client
-        client = OpenAI(api_key=api_key)
-        
-        # Test TTS API specifically
-        logger.info("OpenAI diagnostic: Testing OpenAI TTS API")
-        temp_path = "/tmp/test_tts.mp3"
-        with client.audio.speech.with_streaming_response.create(
-            model="tts-1",
-            voice="alloy",
-            input="This is a diagnostic test of the OpenAI TTS API."
-        ) as tts_response:
-            tts_type = type(tts_response).__name__
-            tts_attrs = dir(tts_response)
-            logger.info(f"OpenAI diagnostic: TTS response type: {tts_type}")
-            logger.info(f"OpenAI diagnostic: TTS response attributes: {tts_attrs}")
-            tts_response.stream_to_file(temp_path)
-            file_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-            logger.info(f"OpenAI diagnostic: Successfully streamed file with size: {file_size} bytes")
-        
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.mp3")
+            asyncio.run(run_speech_diagnostic(api_key, path))
+            size = os.path.getsize(path)
         return jsonify({
-            'status': 'success',
-            'message': 'OpenAI API diagnostic completed',
-            'tts_response_type': tts_type,
-            'tts_methods': [attr for attr in tts_attrs if not attr.startswith('_')],
-            'file_test': os.path.exists(temp_path)
+            "status": "success", "message": "OpenAI speech diagnostic completed",
+            "model": TTS_MODEL, "file_test": True, "file_size": size,
         })
-    except Exception as e:
-        logger.error(f"OpenAI diagnostic error: {str(e)}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
-        return jsonify({
-            'status': 'error',
-            'message': f'Error in OpenAI diagnostic: {str(e)}'
-        }), 500
+    except Exception as exc:
+        logger.error("OpenAI speech diagnostic failed (%s)", type(exc).__name__)
+        return jsonify({"status": "error", "message": "OpenAI speech diagnostic failed"}), 500
 
 
 @app.route('/diagnostic/conversion/<uuid>')
@@ -1020,54 +1002,4 @@ def force_reset_conversion_diagnostic(uuid):
 @diagnostics_required
 def api_health_check():
     """Admin-only OpenAI API health check."""
-    try:
-        from openai import OpenAI
-        # Try to get API key from Flask config first, then fall back to environment
-        api_key = app.config.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        
-        if not api_key:
-            return jsonify({
-                'status': 'error',
-                'message': 'OpenAI API key is missing from both Flask config and environment'
-            }), 500
-            
-        # Create a client
-        client = OpenAI(api_key=api_key)
-        
-        # List models to test the API key (free, unlike a completion call)
-        logger.info("Testing OpenAI API key with a models list call")
-        model_count = sum(1 for _ in client.models.list())
-        
-        logger.info(f"OpenAI API test successful: {model_count} models available")
-        
-        # Test TTS API specifically
-        logger.info("Testing OpenAI TTS API")
-        temp_path = "/tmp/api_health_tts.mp3"
-        with client.audio.speech.with_streaming_response.create(
-            model="tts-1",
-            voice="alloy",
-            input="This is a test of the OpenAI TTS API."
-        ) as tts_response:
-            tts_type = type(tts_response).__name__
-            tts_attrs = dir(tts_response)
-            logger.info(f"TTS response type: {tts_type}")
-            logger.info(f"TTS response attributes: {tts_attrs}")
-            tts_response.stream_to_file(temp_path)
-            logger.info(
-                "TTS streamed content size: %s bytes",
-                os.path.getsize(temp_path) if os.path.exists(temp_path) else 0,
-            )
-        
-        # If we got here, the API key is working
-        return jsonify({
-            'status': 'success',
-            'message': 'OpenAI API key is valid and working properly',
-            'tts_response_type': tts_type
-        })
-    except Exception as e:
-        logger.error(f"Error testing OpenAI API: {str(e)}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
-        return jsonify({
-            'status': 'error',
-            'message': f'Error testing OpenAI API: {str(e)}'
-        }), 500
+    return _speech_diagnostic_response()
