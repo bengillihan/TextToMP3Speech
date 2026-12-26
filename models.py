@@ -4,16 +4,15 @@ from app import db, login_manager
 from flask_login import UserMixin
 from werkzeug.security import generate_password_hash, check_password_hash
 
-TTS_MODEL_FAST = 'tts-1'
-TTS_MODEL_QUALITY = 'gpt-4o-mini-tts'
+from realtime_tts import DEFAULT_TTS_VOICE, TTS_MODEL
+
+# Keep the labels attached to previously generated audio.
+LEGACY_TTS_MODEL_FAST = 'tts-1'
 TTS_MODEL_LABELS = {
-    TTS_MODEL_FAST: 'Fast',
-    TTS_MODEL_QUALITY: 'Quality',
+    LEGACY_TTS_MODEL_FAST: 'Fast',
+    'gpt-4o-mini-tts': 'Quality',
+    TTS_MODEL: 'OpenAI Realtime',
 }
-TTS_MODEL_CHOICES = [
-    (TTS_MODEL_FAST, 'Fast - lower latency'),
-    (TTS_MODEL_QUALITY, 'Quality - better voice and control'),
-]
 
 DEFAULT_CONVERSION_RETENTION_DAYS = 90
 RETENTION_KEEP = 'keep'
@@ -24,12 +23,6 @@ RETENTION_POLICY_CHOICES = [
     ('90', 'Auto-delete after 90 days'),
     (RETENTION_KEEP, 'Keep until I delete it'),
 ]
-
-
-def normalize_tts_model(tts_model):
-    if tts_model in TTS_MODEL_LABELS:
-        return tts_model
-    return TTS_MODEL_FAST
 
 
 def retention_settings_from_policy(policy_value, default_days=DEFAULT_CONVERSION_RETENTION_DAYS):
@@ -81,8 +74,8 @@ class Conversion(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     title = db.Column(db.String(256), nullable=False)
     text = db.Column(db.Text, nullable=False)
-    voice = db.Column(db.String(20), default='onyx')  # Store the selected voice
-    tts_model = db.Column(db.String(64), nullable=False, default=TTS_MODEL_FAST)
+    voice = db.Column(db.String(20), default=DEFAULT_TTS_VOICE)  # Store the selected voice
+    tts_model = db.Column(db.String(64), nullable=False, default=TTS_MODEL)
     keep_forever = db.Column(db.Boolean, nullable=False, default=False)
     retention_days = db.Column(db.Integer, nullable=False, default=DEFAULT_CONVERSION_RETENTION_DAYS)
     status = db.Column(db.String(20), default='pending')  # pending, processing, completed, failed, cancelled
@@ -110,7 +103,7 @@ class Conversion(db.Model):
 
     @property
     def tts_model_label(self):
-        return TTS_MODEL_LABELS.get(normalize_tts_model(self.tts_model), 'Fast')
+        return TTS_MODEL_LABELS.get(self.tts_model, self.tts_model or 'Fast')
 
     @property
     def retention_policy_value(self):

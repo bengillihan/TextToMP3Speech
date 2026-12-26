@@ -9,7 +9,7 @@ from models import (
     APILog,
     Conversion,
     ConversionMetrics,
-    TTS_MODEL_FAST,
+    LEGACY_TTS_MODEL_FAST,
     PodcastPublication,
 )
 
@@ -121,7 +121,7 @@ def ensure_database_schema():
         result = db.session.execute(
             update(Conversion)
             .where(Conversion.tts_model.is_(None))
-            .values(tts_model=TTS_MODEL_FAST)
+            .values(tts_model=LEGACY_TTS_MODEL_FAST)
         )
         if result.rowcount:
             changes.append(f"backfilled {result.rowcount} conversion.tts_model values")
