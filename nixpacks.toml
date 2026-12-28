@@ -5,10 +5,16 @@ nixPkgs = ["...", "ffmpeg-headless"]
 [phases.install]
 # Pin uv explicitly: Nixpacks interpolates $NIXPACKS_UV_VERSION from service
 # variables, and an empty value breaks the build ("pip install uv==").
+#
+# The environment location is pinned to /opt/venv in the build AND the start
+# command. Nixpacks sets UV_PROJECT_ENVIRONMENT itself and its default has
+# differed between versions (/app/.venv vs /opt/venv), so never rely on it.
 cmds = [
-  "python -m venv --copies /opt/venv && . /opt/venv/bin/activate && pip install uv==0.4.30 && uv sync --no-dev --frozen",
+  "python -m venv --copies /opt/venv && . /opt/venv/bin/activate && pip install uv==0.4.30 && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --no-dev --frozen",
+  # Fail the build (not the deploy) if the interpreter or core deps are missing.
+  # Do not import main here: it touches the database.
+  "test -x /opt/venv/bin/python && /opt/venv/bin/python -c 'import gunicorn, flask, psycopg2'",
 ]
 
 [start]
-# `uv sync` ignores VIRTUAL_ENV and installs into /app/.venv
-cmd = "/app/.venv/bin/python -m gunicorn -c gunicorn.conf.py main:app"
+cmd = "/opt/venv/bin/python -m gunicorn -c gunicorn.conf.py main:app"
