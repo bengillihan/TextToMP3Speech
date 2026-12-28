@@ -5,7 +5,7 @@
 Railway can use the included `Procfile`:
 
 ```sh
-/app/.venv/bin/python -m gunicorn -c gunicorn.conf.py main:app
+/opt/venv/bin/python -m gunicorn -c gunicorn.conf.py main:app
 ```
 
 `.python-version` pins deploys to Python 3.12, and `nixpacks.toml` sets the same start command. `nixpacks.toml` installs `ffmpeg-headless` for the audio combiner at runtime; it is not included by default.
@@ -45,6 +45,7 @@ Increase `WEB_CONCURRENCY` only if request traffic needs it. Each extra worker a
 One-click publishing to PodcastPal via Cloudflare R2. Set these **only on a staging service** for the pilot (restricted to the throwaway feed); leave them unset in production until the pilot passes; see [PODCAST_PUBLISHING.md](PODCAST_PUBLISHING.md) for the access model and test plan.
 
 - `PODCAST_PUBLISHING_ENABLED`: `true` enables the feature (default off)
+- `PODCAST_BATCH_ENABLED`: `true` enables the optional manifest batch importer (default off); enable only after staging validation. The server-side job uses one PostgreSQL session advisory lock and explicitly resumes after container restarts.
 - `PODCAST_PUBLISHER_EMAILS`: comma-separated emails allowed to publish (required; any Google account can otherwise sign in)
 - `PODCASTPAL_BASE_URL`, `PODCASTPAL_API_TOKEN`: PodcastPal integration API location and bearer token
 - `R2_ACCOUNT_ID` (or `R2_ENDPOINT_URL`), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`: R2 write credentials (server-side only)

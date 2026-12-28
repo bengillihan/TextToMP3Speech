@@ -129,6 +129,7 @@ app.config["TTS_MAX_PARALLEL_CHUNKS"] = _env_int(
 
 # Podcast publishing (R2 + PodcastPal). Everything is opt-in and off by default.
 app.config["PODCAST_PUBLISHING_ENABLED"] = _env_flag("PODCAST_PUBLISHING_ENABLED", False)
+app.config["PODCAST_BATCH_ENABLED"] = _env_flag("PODCAST_BATCH_ENABLED", False)
 app.config["PODCAST_PUBLISHER_EMAILS"] = {
     email.strip().lower()
     for email in os.environ.get("PODCAST_PUBLISHER_EMAILS", "").split(",")
@@ -162,6 +163,7 @@ with app.app_context():
     # Import models and routes
     from models import User, Conversion, ConversionMetrics, APILog
     import routes
+    import podcast_batch
     from google_auth import google_auth
     
     # Register blueprints

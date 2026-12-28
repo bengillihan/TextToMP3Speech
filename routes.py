@@ -23,7 +23,7 @@ from models import (
     Conversion,
     ConversionMetrics,
     APILog,
-    PodcastPublication,
+    PodcastPublication, PodcastBatchItem,
     normalize_tts_model,
     retention_settings_from_policy,
 )
@@ -320,7 +320,8 @@ def conversion_progress(uuid):
         logger.debug(f"Progress for conversion {uuid}: status={conversion.status}, progress={conversion.progress}")
         
         stale_after_minutes = app.config.get("STUCK_CONVERSION_MINUTES", 15)
-        if conversion.status == 'processing':
+        batch_owned = PodcastBatchItem.query.filter_by(conversion_uuid=conversion.uuid).first() is not None
+        if conversion.status == 'processing' and not batch_owned:
             result = requeue_stale_processing_conversions(
                 stale_after_minutes=stale_after_minutes,
                 conversion_id=conversion.id,
@@ -329,7 +330,7 @@ def conversion_progress(uuid):
                 logger.warning(f"Conversion {uuid} was stale in processing state, requeued")
                 db.session.refresh(conversion)
 
-        if conversion.status == 'pending':
+        if conversion.status == 'pending' and not batch_owned:
             restarted = claim_stale_pending_conversion_for_restart(
                 conversion.id,
                 stale_after_minutes=stale_after_minutes,
@@ -345,7 +346,7 @@ def conversion_progress(uuid):
                 })
         
         # Check if the file exists if status is completed
-        if conversion.status == 'completed' and conversion.file_path:
+        if conversion.status == 'completed' and conversion.file_path and not batch_owned:
             if not os.path.exists(conversion.file_path):
                 logger.warning(f"File missing for completed conversion {uuid}, regenerating")
                 # File is missing, mark for regeneration
