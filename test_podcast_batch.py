@@ -68,6 +68,14 @@ class BatchTests(unittest.TestCase):
 
     def tearDown(self):
         for p in reversed(self.patches):p.stop()
+        # Leave no rows behind: other test modules share the throwaway database
+        # and create a user with the same allowlisted email.
+        from models import PodcastBatch,PodcastBatchItem,PodcastPublication,Conversion,User
+        self.db.session.rollback()
+        for model in (PodcastBatchItem,PodcastBatch,PodcastPublication,Conversion):
+            self.db.session.query(model).delete()
+        self.db.session.query(User).filter(User.id==self.user_id).delete()
+        self.db.session.commit()
         self.db.session.remove();self.ctx.pop();self.tmp.cleanup()
 
     def archive(self,count=2,edit=None,filename='transcripts/reading.txt'):
@@ -104,6 +112,22 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(self.tts_calls),2);self.assertEqual(len(self.publish_calls),2)
         self.assertEqual(PodcastPublication.query.filter_by(user_id=self.user_id).count(),2)
         self.batcher.run_batch(id);self.assertEqual(len(self.tts_calls),2);self.assertEqual(len(self.publish_calls),2)
+
+    @unittest.skipUnless((TEST_DB or '').startswith('postgresql'),'advisory locks need PostgreSQL')
+    def test_advisory_lock_held_elsewhere_blocks_run_and_is_released(self):
+        from sqlalchemy import text
+        from models import PodcastBatch
+        id=self.preview()
+        other=self.db.engine.connect().execution_options(isolation_level='AUTOCOMMIT')
+        try:
+            self.assertTrue(other.execute(text('SELECT pg_try_advisory_lock(:k)'),{'k':self.batcher.BATCH_LOCK_ID}).scalar())
+            self.batcher.run_batch(id);self.db.session.expire_all()
+            self.assertEqual(self.db.session.get(PodcastBatch,id).status,'preview')
+            self.assertEqual(self.tts_calls,[])
+        finally:
+            other.execute(text('SELECT pg_advisory_unlock(:k)'),{'k':self.batcher.BATCH_LOCK_ID});other.close()
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        self.assertEqual(self.db.session.get(PodcastBatch,id).status,'complete')
 
     def test_exact_zip_reupload_reuses_batch(self):
         raw=self.archive();id=self.preview(raw);self.assertEqual(self.preview(raw),id)
