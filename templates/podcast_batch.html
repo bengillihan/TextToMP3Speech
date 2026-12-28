@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% block title %}Podcast batches{% endblock %}
+{% block content %}
+<h1>Podcast batches</h1>
+{% if not batch %}
+<p>Upload a ZIP with <code>batch_manifest.csv</code> and UTF-8 files in <code>transcripts/</code>. The preview does not generate or publish audio. This version uses Onyx Fast and Pacific release times.</p>
+<form method="post" enctype="multipart/form-data" class="card p-3 mb-4">
+  {{ form.hidden_tag() }}
+  {{ form.archive.label(class_='form-label') }} {{ form.archive(class_='form-control', accept='.zip') }}
+  {% for error in form.archive.errors %}<p class="text-danger">{{ error }}</p>{% endfor %}
+  {{ form.submit(class_='btn btn-primary mt-3') }}
+</form>
+<h2>Recent batches</h2>
+<ul>{% for job in batches %}<li><a href="{{ url_for('podcast_batch_detail',batch_id=job.id) }}">{{ job.feed_name }} — batch {{ job.id }}</a> ({{ job.status }})</li>{% else %}<li>No batches yet.</li>{% endfor %}</ul>
+{% else %}
+<p><a href="{{ url_for('podcast_batch_page') }}">All batches</a></p>
+<h2>{{ batch.feed_name }} — batch {{ batch.id }}</h2>
+<p>Status: <strong>{{ batch.status }}</strong> · {{ items|selectattr('status','in',['published','skipped'])|list|length }} of {{ items|length }} done · {{ '{:,}'.format(total_chars) }} submitted characters maximum (already published episodes are skipped).</p>
+{% if batch.last_error %}<div class="alert alert-warning">{{ batch.last_error }}</div>{% endif %}
+{% if batch.status != 'complete' %}
+<div class="card p-3">
+<p>Review the release dates and existing feed before starting. Episodes recorded by this converter at the same time and title are skipped; an independently imported episode may not be visible to the converter. Never import a date already in PodcastPal unless its matching publication is recorded here. The worker stops on the first error. Refresh this page to monitor progress. A restart requires explicit resume; the same saved MP3 and publishing ID are reused when possible.</p>
+<form method="post">
+{{ form.hidden_tag() }}
+<div class="form-check">{{ form.approve_public(class_='form-check-input') }} {{ form.approve_public.label(class_='form-check-label') }}</div>
+{% for error in form.approve_public.errors %}<p class="text-danger">{{ error }}</p>{% endfor %}
+<div class="form-check">{{ form.regenerate(class_='form-check-input') }} {{ form.regenerate.label(class_='form-check-label') }}</div>
+{{ form.submit(class_='btn btn-primary mt-2') }}
+</form>
+{% if batch.status == 'running' %}<form method="post" class="mt-2">{{ form.csrf_token }}<button class="btn btn-outline-warning" name="action" value="pause">Pause after current episode</button></form>{% endif %}
+</div>
+{% endif %}
+<a class="btn btn-outline-secondary my-3" href="{{ url_for('podcast_batch_detail',batch_id=batch.id) }}">Refresh status</a>
+<div class="table-responsive"><table class="table table-striped"><thead><tr><th>Release (Pacific)</th><th>Episode</th><th>Characters</th><th>Recurring</th><th>Status</th><th>PodcastPal ID / issue</th></tr></thead><tbody>{% for item in items %}<tr><td>{{ to_pacific(item.release_at_utc).strftime('%Y-%m-%d %H:%M %Z') }}</td><td>{{ item.title }}</td><td>{{ '{:,}'.format(item.script|length) }}</td><td>{{ 'Yes' if item.is_recurring else 'No' }}</td><td>{{ item.status }}</td><td>{{ item.last_error or item.podcastpal_episode_id or '' }}</td></tr>{% endfor %}</tbody></table></div>
+{% endif %}
+{% endblock %}

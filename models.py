@@ -213,3 +213,37 @@ class PodcastPublication(db.Model):
 
     def __repr__(self):
         return f'<PodcastPublication {self.publishing_id} {self.status}>'
+
+
+class PodcastBatch(db.Model):
+    """A previewed, user-owned batch plan; no conversion runs on upload."""
+    __table_args__ = (db.UniqueConstraint('user_id', 'manifest_hash', name='uq_batch_manifest_user'),)
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    manifest_hash = db.Column(db.String(64), nullable=False)
+    feed_id = db.Column(db.Integer, nullable=False)
+    feed_name = db.Column(db.String(200), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default='preview')
+    pause_requested = db.Column(db.Boolean, nullable=False, default=False)
+    last_error = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    items = db.relationship('PodcastBatchItem', backref='batch', lazy='dynamic', cascade='all, delete-orphan')
+
+
+class PodcastBatchItem(db.Model):
+    __table_args__ = (
+        db.UniqueConstraint('batch_id', 'release_at_utc', name='uq_batch_release'),
+        db.Index('ix_batch_item_conversion_uuid', 'conversion_uuid'),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    batch_id = db.Column(db.Integer, db.ForeignKey('podcast_batch.id'), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, nullable=False)
+    script = db.Column(db.Text, nullable=False)
+    script_hash = db.Column(db.String(64), nullable=False)
+    release_at_utc = db.Column(db.DateTime, nullable=False)
+    is_recurring = db.Column(db.Boolean, nullable=False, default=False)
+    conversion_uuid = db.Column(db.String(36), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default='pending')
+    last_error = db.Column(db.Text)
+    podcastpal_episode_id = db.Column(db.Integer)
