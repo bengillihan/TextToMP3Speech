@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% block title %}Audio cleanup{% endblock %}
+{% block content %}
+<h1>Audio cleanup</h1>
+<p>Preview of audio files on the server created on <strong>{{ plan.day.strftime('%A, %b %d, %Y') }}</strong> (Pacific time). Nothing is deleted until you confirm below.
+Conversion records, logs, and audio already on R2/PodcastPal are never touched.</p>
+<form method="get" class="row g-2 mb-4">
+  <div class="col-auto"><input type="date" name="day" value="{{ plan.day.isoformat() }}" class="form-control"></div>
+  <div class="col-auto form-check align-self-center"><input class="form-check-input" type="checkbox" name="include_keep" value="1" id="ik" {% if form.include_keep.data %}checked{% endif %}> <label class="form-check-label" for="ik">include "Keep until I delete it"</label></div>
+  <div class="col-auto"><button class="btn btn-outline-secondary">Preview</button></div>
+</form>
+<div class="card p-3 mb-3">
+  <p class="mb-1"><strong>{{ plan.delete|length }}</strong> files would be deleted ({{ '%.1f'|format(megabytes) }} MB):
+     {{ plan.conversion_files|length }} conversion MP3s, {{ plan.orphan_files|length }} leftover files.</p>
+  {% if plan.delete %}
+  <details><summary>Show the first 25</summary><ul class="mb-0">{% for cid, path, size, label in plan.delete[:25] %}<li>{{ label }} &middot; {{ '%.1f'|format(size/1048576) }} MB</li>{% endfor %}</ul></details>
+  {% endif %}
+</div>
+{% if plan.kept %}
+<div class="card p-3 mb-3"><p class="mb-1"><strong>{{ plan.kept|length }}</strong> files will be kept:</p>
+  <ul class="mb-0">{% for label, reason in plan.kept[:25] %}<li>{{ label }} &mdash; {{ reason }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if plan.delete %}
+<form method="post" class="card p-3">
+  {{ form.hidden_tag() }}
+  <input type="hidden" name="day" value="{{ plan.day.isoformat() }}">
+  {% if form.include_keep.data %}<input type="hidden" name="include_keep" value="y">{% endif %}
+  <div class="form-check mb-3"><input class="form-check-input" type="checkbox" name="confirm" id="confirm" value="y"> <label class="form-check-label" for="confirm">{{ form.confirm.label.text }}</label></div>
+  <button class="btn btn-danger" type="submit">Delete these {{ plan.delete|length }} files</button>
+</form>
+{% else %}<p>Nothing to delete for this day.</p>{% endif %}
+{% endblock %}

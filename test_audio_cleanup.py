@@ -1,0 +1,210 @@
+"""Owner-only audio cleanup tests (temp folder, throwaway Postgres):
+
+    TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/scratch python -m unittest test_audio_cleanup
+"""
+import os
+import shutil
+import tempfile
+import time
+import unittest
+import uuid
+from datetime import date, datetime, timedelta
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+TEST_DB = os.environ.get('TEST_DATABASE_URL')
+if TEST_DB:
+    os.environ.update(DATABASE_URL=TEST_DB, SESSION_SECRET='test-secret', AUTO_CREATE_TABLES='true',
+                      RECOVER_STUCK_CONVERSIONS_ON_STARTUP='false')
+
+PACIFIC = ZoneInfo('America/Los_Angeles')
+DAY = date(2026, 12, 29)
+
+
+def at(day, hour, minute=0):
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=PACIFIC).timestamp()
+
+
+@unittest.skipUnless(TEST_DB, 'TEST_DATABASE_URL not set')
+class CleanupTests(unittest.TestCase):
+    def setUp(self):
+        from app import app, db
+        import audio_cleanup
+        from models import User
+        self.app, self.db, self.ac = app, db, audio_cleanup
+        self.ctx = app.app_context(); self.ctx.push()
+        db.create_all()
+        self.root = tempfile.mkdtemp(); self.outside = tempfile.mkdtemp()
+        tag = uuid.uuid4().hex[:8]
+        self.owner_email, self.other_email = f'owner{tag}@example.test', f'other{tag}@example.test'
+        self.owner = User(username=f'o{tag}', email=self.owner_email)
+        self.other = User(username=f'x{tag}', email=self.other_email)
+        db.session.add_all([self.owner, self.other]); db.session.commit()
+        self.owner_id, self.other_id = self.owner.id, self.other.id
+        self.original = dict(app.config)
+        app.config.update(TESTING=True, WTF_CSRF_ENABLED=False, AUDIO_STORAGE_PATH=self.root,
+                          PODCAST_PUBLISHER_EMAILS={self.owner_email})
+        self.convs = []; self.pubs = []
+
+    def tearDown(self):
+        from models import Conversion, PodcastPublication, User
+        db = self.db; db.session.rollback()
+        if self.pubs:
+            db.session.query(PodcastPublication).filter(PodcastPublication.id.in_(self.pubs)).delete(synchronize_session=False)
+        if self.convs:
+            db.session.query(Conversion).filter(Conversion.id.in_(self.convs)).delete(synchronize_session=False)
+        db.session.query(User).filter(User.id.in_([self.owner_id, self.other_id])).delete(synchronize_session=False)
+        db.session.commit(); db.session.remove()
+        self.app.config.clear(); self.app.config.update(self.original)
+        shutil.rmtree(self.root, ignore_errors=True); shutil.rmtree(self.outside, ignore_errors=True); self.ctx.pop()
+
+    # ---- helpers
+    def make_file(self, name, mtime, folder=None, size=100):
+        path = os.path.join(folder or self.root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(b'x' * size)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def conv(self, name, mtime, status='completed', keep=False, folder=None):
+        from models import Conversion
+        path = self.make_file(name, mtime, folder)
+        c = Conversion(user_id=self.owner_id, title=name, text='t', voice='onyx', tts_model='tts-1',
+                       status=status, progress=100.0, file_path=path, keep_forever=keep)
+        self.db.session.add(c); self.db.session.commit(); self.convs.append(c.id)
+        return c
+
+    def publication(self, conv, registered):
+        from models import PodcastPublication
+        p = PodcastPublication(user_id=self.owner_id, conversion_uuid=conv.uuid, feed_id=1, feed_name='f', title='t',
+                               release_at_utc=datetime(2027, 1, 1), publishing_id=str(uuid.uuid4()),
+                               object_key='k', media_url='https://audio.example.test/k.mp3',
+                               registered_at=datetime.utcnow() if registered else None)
+        self.db.session.add(p); self.db.session.commit(); self.pubs.append(p.id)
+
+    def client(self, user_id):
+        from flask import g
+        g.pop('_login_user', None)
+        c = self.app.test_client()
+        with c.session_transaction() as s:
+            s['_user_id'] = str(user_id); s['_fresh'] = True
+        return c
+
+    def reload(self, c):
+        from models import Conversion
+        self.db.session.expire_all()
+        return self.db.session.get(Conversion, c.id)
+
+    # ---- planning and deleting
+    def test_deletes_only_that_days_files_and_clears_file_path(self):
+        today1, today2 = self.conv('a.mp3', at(DAY, 9)), self.conv('b.mp3', at(DAY, 23, 50))
+        before, after = self.conv('c.mp3', at(DAY - timedelta(days=1), 23, 59)), self.conv('d.mp3', at(DAY + timedelta(days=1), 0, 1))
+        plan = self.ac.build_plan(DAY)
+        self.assertEqual(sorted(d[3].split(' (')[0] for d in plan.delete), ['a.mp3', 'b.mp3'])
+        removed, freed = self.ac.execute_plan(plan)
+        self.assertEqual((removed, freed), (2, 200))
+        for c in (today1, today2):
+            c = self.reload(c)
+            self.assertIsNone(c.file_path); self.assertEqual(c.status, 'completed')
+        for c in (before, after):
+            c = self.reload(c)
+            self.assertTrue(os.path.exists(c.file_path))
+
+    def test_preview_deletes_nothing(self):
+        c = self.conv('a.mp3', at(DAY, 9))
+        r = self.client(self.owner_id).get('/admin/audio-cleanup?day=2026-12-29')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('1</strong> files would be deleted', r.get_data(as_text=True))
+        self.assertTrue(os.path.exists(self.reload(c).file_path))
+
+    def test_post_needs_confirmation_then_deletes(self):
+        c = self.conv('a.mp3', at(DAY, 9)); path = c.file_path
+        cl = self.client(self.owner_id)
+        cl.post('/admin/audio-cleanup', data={'day': '2026-12-29'})
+        self.assertTrue(os.path.exists(path))
+        r = cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'})
+        self.assertEqual(r.status_code, 302)
+        self.assertFalse(os.path.exists(path)); self.assertIsNone(self.reload(c).file_path)
+
+    def test_things_that_must_be_kept(self):
+        now = time.time()
+        running = self.conv('running.mp3', at(DAY, 9), status='processing')
+        pending_pub = self.conv('unfinished.mp3', at(DAY, 9)); self.publication(pending_pub, registered=False)
+        done_pub = self.conv('published.mp3', at(DAY, 9)); self.publication(done_pub, registered=True)
+        keep = self.conv('keep.mp3', at(DAY, 9), keep=True)
+        outside = self.conv('outside.mp3', at(DAY, 9), folder=self.outside)
+        plan = self.ac.build_plan(DAY)
+        self.assertEqual([d[3].split(' (')[0] for d in plan.delete], ['published.mp3'])
+        reasons = {label.split(' (')[0]: why for label, why in plan.kept}
+        self.assertEqual(set(reasons), {'running.mp3', 'unfinished.mp3', 'keep.mp3', 'outside.mp3'})
+        self.ac.execute_plan(plan)
+        for c in (running, pending_pub, keep, outside):
+            self.assertTrue(os.path.exists(self.reload(c).file_path), c.title)
+        plan2 = self.ac.build_plan(DAY, include_keep=True)
+        self.assertIn('keep.mp3', [d[3].split(' (')[0] for d in plan2.delete])
+
+    def test_files_written_in_the_last_ten_minutes_are_kept(self):
+        today = self.ac.pacific_today()
+        fresh = self.conv('fresh.mp3', time.time() - 60)
+        old = self.conv('older.mp3', time.time() - 3600)
+        if self.ac.day_window(today)[0] > time.time() - 3600:      # first hour of the day: skip the 'older' half
+            self.skipTest('too close to midnight')
+        plan = self.ac.build_plan(today)
+        self.assertEqual([d[3].split(' (')[0] for d in plan.delete], ['older.mp3'])
+        self.assertIn('fresh.mp3', [k[0].split(' (')[0] for k in plan.kept])
+
+    def test_leftover_files_and_empty_folders(self):
+        orphan = self.make_file('work-folder/0_chunk.mp3', at(DAY, 10))
+        referenced = self.conv('real/ref.mp3', at(DAY, 10))
+        old_orphan = self.make_file('old-folder/x.mp3', at(DAY - timedelta(days=3), 10))
+        plan = self.ac.build_plan(DAY)
+        self.assertEqual(sorted(os.path.relpath(d[1], os.path.realpath(self.root)) for d in plan.delete),
+                         ['real/ref.mp3', 'work-folder/0_chunk.mp3'])
+        self.ac.execute_plan(plan)
+        self.assertFalse(os.path.exists(orphan)); self.assertFalse(os.path.exists(os.path.dirname(orphan)))
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'real')))
+        self.assertTrue(os.path.exists(old_orphan)); self.assertTrue(os.path.isdir(self.root))
+
+    def test_symlinks_are_never_followed(self):
+        target = self.make_file('target.mp3', at(DAY, 10), folder=self.outside)
+        link = os.path.join(self.root, 'link.mp3'); os.symlink(target, link)
+        plan = self.ac.build_plan(DAY)
+        self.assertEqual(plan.delete, [])
+        self.ac.execute_plan(plan)
+        self.assertTrue(os.path.exists(target)); self.assertTrue(os.path.islink(link))
+
+    def test_cleaned_conversion_is_not_regenerated_on_download_or_progress(self):
+        c = self.conv('a.mp3', at(DAY, 9)); self.ac.execute_plan(self.ac.build_plan(DAY))
+        cl = self.client(self.owner_id)
+        with patch('routes.process_conversion') as started:
+            cl.get(f'/conversion/{c.uuid}/download')
+            cl.get(f'/conversion/{c.uuid}/progress')
+        started.assert_not_called()
+        self.assertEqual(self.reload(c).status, 'completed')
+
+    # ---- who may use it
+    def test_owner_only(self):
+        c = self.conv('a.mp3', at(DAY, 9)); path = c.file_path
+        for uid in (self.other_id,):
+            cl = self.client(uid)
+            self.assertEqual(cl.get('/admin/audio-cleanup').status_code, 404)
+            self.assertEqual(cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}).status_code, 404)
+        from flask import g
+        g.pop('_login_user', None)
+        anon = self.app.test_client()
+        self.assertIn(anon.get('/admin/audio-cleanup').status_code, (302, 401))
+        self.assertEqual(anon.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}).status_code in (302, 401), True)
+        self.assertTrue(os.path.exists(path))
+        self.app.config['PODCAST_PUBLISHER_EMAILS'] = set()
+        self.assertEqual(self.client(self.owner_id).get('/admin/audio-cleanup').status_code, 404)
+
+    def test_day_window_handles_daylight_saving(self):
+        s, e = self.ac.day_window(date(2027, 3, 14))          # spring forward: a 23-hour day
+        self.assertEqual((e - s) / 3600, 23)
+        s, e = self.ac.day_window(date(2026, 12, 29))
+        self.assertEqual((e - s) / 3600, 24)
+
+
+if __name__ == '__main__':
+    unittest.main()

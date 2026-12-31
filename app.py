@@ -176,6 +176,7 @@ with app.app_context():
     from models import User, Conversion, ConversionMetrics, APILog
     import routes
     import podcast_batch
+    import audio_cleanup
     from google_auth import google_auth
     
     # Register blueprints
