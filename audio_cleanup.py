@@ -8,6 +8,9 @@ which audio files were created that day and which would be kept and why. Pressin
 * Deleting a conversion's MP3 also clears its file_path, exactly like the app's own cleanup,
   so the conversion shows "not ready for download" instead of being re-rendered with OpenAI.
   Conversion rows, logs, podcast records and R2/PodcastPal audio are never touched.
+* Refuses to run at all while any conversion is pending or processing (it names them, so a stuck one
+  can be cancelled), and checks again immediately before deleting.
+* Only folders that this cleanup itself emptied are removed; other empty folders are left alone.
 * Kept, with a reason: conversions still pending/processing, files written in the last 10
   minutes, files whose podcast publication hasn't reached PodcastPal yet (a retry needs them),
   conversions marked "Keep until I delete it" (unless ticked), symlinks, and anything outside
@@ -50,6 +53,27 @@ def day_window(day):
     start = datetime(day.year, day.month, day.day, tzinfo=PACIFIC)
     nxt = day + timedelta(days=1)
     return start.timestamp(), datetime(nxt.year, nxt.month, nxt.day, tzinfo=PACIFIC).timestamp()
+
+
+class CleanupBlocked(Exception):
+    """Raised when a conversion is pending or processing; carries the names to show."""
+
+    def __init__(self, blockers):
+        super().__init__('; '.join(blockers))
+        self.blockers = blockers
+
+
+def blocking_conversions(now=None):
+    """Every conversion that is pending or processing, named so a stuck one can be cleared."""
+    now = datetime.utcnow() if now is None else now
+    rows = Conversion.query.filter(Conversion.status.in_(('pending', 'processing'))).order_by(Conversion.id).all()
+    out = []
+    for conv in rows:
+        stamp = conv.updated_at or conv.created_at
+        minutes = int((now - stamp).total_seconds() // 60) if stamp else None
+        age = f', last update {minutes} min ago' if minutes is not None else ''
+        out.append(f'#{conv.id} "{(conv.title or "")[:60]}" ({conv.status}{age})')
+    return out
 
 
 @dataclass
@@ -124,10 +148,18 @@ def build_plan(day, include_keep=False, now=None):
 
 
 def execute_plan(plan):
-    """Delete the planned files. Returns (files removed, bytes freed)."""
+    """Delete the planned files. Returns (files removed, bytes freed).
+
+    Re-checks for running conversions immediately before the first deletion and raises
+    CleanupBlocked (deleting nothing) if there is one.
+    """
+    blockers = blocking_conversions()
+    if blockers:
+        raise CleanupBlocked(blockers)
     root = os.path.realpath(app.config['AUDIO_STORAGE_PATH'])
     removed = freed = 0
     cleared = []
+    touched = set()                      # folders we took a file out of
     for conv_id, path, size, _label in plan.delete:
         if not _inside(root, os.path.realpath(path)) or os.path.islink(path):
             continue
@@ -140,17 +172,21 @@ def execute_plan(plan):
             continue
         removed += 1
         freed += size
+        touched.add(os.path.dirname(path))
         if conv_id is not None:
             cleared.append(conv_id)
     if cleared:
         Conversion.query.filter(Conversion.id.in_(cleared)).update({Conversion.file_path: None}, synchronize_session=False)
         db.session.commit()
-    for folder, _dirs, _files in os.walk(root, topdown=False, followlinks=False):
-        if folder != root:
+    # Remove only folders this cleanup emptied: the folders we deleted from, then any
+    # parent that became empty as a result. Never the root, never a folder we didn't touch.
+    for folder in sorted(touched, key=len, reverse=True):
+        while folder != root and _inside(root, folder):
             try:
-                os.rmdir(folder)        # only succeeds when empty
+                os.rmdir(folder)         # succeeds only when empty
             except OSError:
-                pass
+                break
+            folder = os.path.dirname(folder)
     logger.info('Audio cleanup removed %s files (%.1f MB) for %s', removed, freed / 1048576, plan.day)
     return removed, freed
 
@@ -178,8 +214,14 @@ def audio_cleanup_page():
             if not form.confirm.data:
                 flash('Tick the confirmation box to delete.', 'warning')
             else:
-                removed, freed = execute_plan(plan)
-                flash(f'Deleted {removed} files ({freed / 1048576:.1f} MB).', 'success')
+                try:
+                    blockers = blocking_conversions()
+                    if blockers:
+                        raise CleanupBlocked(blockers)
+                    removed, freed = execute_plan(plan)
+                    flash(f'Deleted {removed} files ({freed / 1048576:.1f} MB).', 'success')
+                except CleanupBlocked as blocked:
+                    flash('Nothing was deleted. A conversion is still running: ' + '; '.join(blocked.blockers), 'danger')
             return redirect(url_for('audio_cleanup_page', day=form.day.data.isoformat(),
                                     include_keep='1' if form.include_keep.data else ''))
         flash('Pick a valid day.', 'danger')
@@ -190,4 +232,5 @@ def audio_cleanup_page():
     include_keep = bool(request.args.get('include_keep'))
     form.day.data, form.include_keep.data = day, include_keep
     plan = build_plan(day, include_keep=include_keep)
-    return render_template('audio_cleanup.html', form=form, plan=plan, megabytes=plan.bytes / 1048576)
+    return render_template('audio_cleanup.html', form=form, plan=plan, megabytes=plan.bytes / 1048576,
+                           blockers=blocking_conversions())

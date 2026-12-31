@@ -27,7 +27,8 @@ Railway app -> Cloudflare Access (service token) -> tunnel -> 127.0.0.1:8770 -> 
 ```sh
 # 1. Create the key (it is never printed):
 security add-generic-password -U -a "$USER" -s mac-voice-key -w "$(openssl rand -hex 32)"
-# 2. Install and start the LaunchAgent (starts at sign-in, restarts if it stops):
+# 2. Install and start the LaunchAgent (starts at sign-in, restarts if it stops). First it downloads the
+#    model if needed and checks that it loads offline; if that fails, nothing is installed or restarted:
 mac-voice/install.sh
 # 3. Check:
 curl -s http://127.0.0.1:8770/health
