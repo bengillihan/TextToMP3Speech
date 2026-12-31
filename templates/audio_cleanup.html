@@ -20,7 +20,11 @@ Conversion records, logs, and audio already on R2/PodcastPal are never touched.<
 <div class="card p-3 mb-3"><p class="mb-1"><strong>{{ plan.kept|length }}</strong> files will be kept:</p>
   <ul class="mb-0">{% for label, reason in plan.kept[:25] %}<li>{{ label }} &mdash; {{ reason }}</li>{% endfor %}</ul></div>
 {% endif %}
-{% if plan.delete %}
+{% if blockers %}
+<div class="alert alert-danger"><strong>Deleting is switched off while a conversion is running.</strong>
+  Wait for it to finish, or cancel a stuck one on My Conversions, then reload this page:
+  <ul class="mb-0">{% for b in blockers %}<li>{{ b }}</li>{% endfor %}</ul></div>
+{% elif plan.delete %}
 <form method="post" class="card p-3">
   {{ form.hidden_tag() }}
   <input type="hidden" name="day" value="{{ plan.day.isoformat() }}">

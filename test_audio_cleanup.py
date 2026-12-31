@@ -2,6 +2,7 @@
 
     TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/scratch python -m unittest test_audio_cleanup
 """
+import itertools
 import os
 import shutil
 import tempfile
@@ -138,7 +139,10 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual([d[3].split(' (')[0] for d in plan.delete], ['published.mp3'])
         reasons = {label.split(' (')[0]: why for label, why in plan.kept}
         self.assertEqual(set(reasons), {'running.mp3', 'unfinished.mp3', 'keep.mp3', 'outside.mp3'})
-        self.ac.execute_plan(plan)
+        # the running conversion also blocks execution outright; bypass that here to prove
+        # the plan itself still protects its file (defence in depth)
+        with patch.object(self.ac, 'blocking_conversions', return_value=[]):
+            self.ac.execute_plan(plan)
         for c in (running, pending_pub, keep, outside):
             self.assertTrue(os.path.exists(self.reload(c).file_path), c.title)
         plan2 = self.ac.build_plan(DAY, include_keep=True)
@@ -182,6 +186,68 @@ class CleanupTests(unittest.TestCase):
             cl.get(f'/conversion/{c.uuid}/progress')
         started.assert_not_called()
         self.assertEqual(self.reload(c).status, 'completed')
+
+    # ---- running conversions block deleting
+    def test_refuses_while_a_conversion_is_pending_or_processing_and_names_it(self):
+        for status in ('processing', 'pending'):
+            with self.subTest(status=status):
+                done = self.conv(f'done-{status}.mp3', at(DAY, 9))
+                stuck = self.conv(f'stuck-{status}.mp3', at(DAY, 9), status=status)
+                cl = self.client(self.owner_id)
+                page = cl.get('/admin/audio-cleanup?day=2026-12-29').get_data(as_text=True)
+                self.assertIn('Deleting is switched off', page)
+                self.assertIn(f'#{stuck.id}', page); self.assertIn(f'stuck-{status}.mp3', page)
+                self.assertNotIn('Delete these', page)
+                r = cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}, follow_redirects=True)
+                text = r.get_data(as_text=True)
+                self.assertIn('Nothing was deleted', text); self.assertIn(f'#{stuck.id}', text)
+                self.assertIn(status, text)
+                self.assertTrue(os.path.exists(self.reload(done).file_path))
+                self.assertTrue(os.path.exists(self.reload(stuck).file_path))
+                # clearing the stuck one unblocks it
+                stuck.status = 'cancelled'; self.db.session.commit()
+                cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'})
+                self.assertIsNone(self.reload(done).file_path)
+
+    def test_checks_again_right_before_deleting(self):
+        done = self.conv('done.mp3', at(DAY, 9))
+        plan = self.ac.build_plan(DAY)                        # nothing running when the plan is made
+        late = self.conv('started-late.mp3', at(DAY, 9), status='processing')
+        with self.assertRaises(self.ac.CleanupBlocked) as ctx:
+            self.ac.execute_plan(plan)
+        self.assertIn(f'#{late.id}', ctx.exception.blockers[0])
+        self.assertTrue(os.path.exists(self.reload(done).file_path))
+        # and through the page: the first check passes, a conversion starts, the second check stops it
+        racing = ['#99 "late one" (processing, last update 0 min ago)']
+        with patch.object(self.ac, 'blocking_conversions', side_effect=itertools.chain([[]], itertools.repeat(racing))):
+            r = self.client(self.owner_id).post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'},
+                                                follow_redirects=True)
+        self.assertIn('Nothing was deleted', r.get_data(as_text=True)); self.assertIn('#99', r.get_data(as_text=True))
+        self.assertTrue(os.path.exists(self.reload(done).file_path))
+
+    # ---- only folders this cleanup emptied
+    def test_only_folders_the_cleanup_emptied_are_removed(self):
+        old_empty = os.path.join(self.root, 'already-empty'); os.makedirs(old_empty)
+        nested_empty = os.path.join(self.root, 'a', 'b', 'also-empty'); os.makedirs(nested_empty)
+        busy = self.make_file('shared/keep-me.txt', at(DAY - timedelta(days=5), 10))        # other day: stays
+        self.make_file('shared/leftover.mp3', at(DAY, 10))                                  # ours: goes
+        self.make_file('x/y/z/leftover.mp3', at(DAY, 10))                                   # x, y, z all emptied by us
+        self.ac.execute_plan(self.ac.build_plan(DAY))
+        self.assertTrue(os.path.isdir(old_empty)); self.assertTrue(os.path.isdir(nested_empty))
+        self.assertTrue(os.path.exists(busy))                                                # folder still has a file
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'x')))                       # fully emptied chain removed
+        self.assertTrue(os.path.isdir(self.root))
+
+    def test_a_running_conversions_fresh_empty_folder_survives(self):
+        # A conversion starts after the safety check passed: its just-created, still-empty work
+        # folder must not be swept up, even though other folders are removed.
+        self.make_file('old-work/0_chunk.mp3', at(DAY, 10))
+        running_dir = os.path.join(self.root, 'work-for-running-conversion'); os.makedirs(running_dir)
+        self.conv('in-progress.mp3', at(DAY, 9), status='processing')
+        with patch.object(self.ac, 'blocking_conversions', return_value=[]):
+            self.ac.execute_plan(self.ac.build_plan(DAY))
+        self.assertTrue(os.path.isdir(running_dir))
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'old-work')))
 
     # ---- who may use it
     def test_owner_only(self):
