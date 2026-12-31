@@ -54,6 +54,27 @@ One-click publishing to PodcastPal via Cloudflare R2. Set these **only on a stag
 
 The `podcast_publication` table is created by the startup schema check (or `python -m flask --app main ensure-db-schema`). Published audio lives in R2 and is not touched by `cleanup-conversions`.
 
+## Michael: a voice made on the Mac mini (optional, off by default)
+
+Michael is read aloud by Kokoro on the owner's Mac mini (`mac-voice/`, see its README) and reached through a Cloudflare
+tunnel protected by Cloudflare Access. The other voices are unchanged. Michael is **not offered at all** until the first four
+variables are set, and then only to the e-mail addresses in `MAC_VOICE_EMAILS` (checked on the page, when the form is
+submitted, and again when the conversion is processed). Michael does not need `OPENAI_API_KEY`.
+
+| Variable | Value |
+|---|---|
+| `MAC_VOICE_URL` | Base URL of the voice service, ending in `/v1` (for example `https://voice.example.com/v1`) |
+| `MAC_VOICE_KEY` | The service's bearer key (from the Mac's Keychain; secret) |
+| `MAC_VOICE_CF_ID` | Cloudflare Access service token Client ID |
+| `MAC_VOICE_CF_SECRET` | Cloudflare Access service token Client Secret (secret; shown only once in Cloudflare) |
+| `MAC_VOICE_EMAILS` | Comma-separated sign-in e-mail addresses allowed to use Michael |
+
+Behavior: pieces of up to 4,000 characters are sent **one at a time across all conversions** (about 16 s each on the mini) with a
+90 s client limit and no hidden client retries; the converter's own 3 retries still apply. If the mini, the tunnel or Cloudflare
+is down (connection failure, timeout, or a Cloudflare 502/503/504/52x/530 page), the conversion fails with
+"The Mac mini can't be reached. Is it on and signed in?". If Cloudflare Access or the service refuses the credentials, it says so
+instead. Rollback: unset `MAC_VOICE_URL`; Michael disappears. Existing Michael conversions stay downloadable.
+
 ## Scheduled Cleanup
 
 Run this command from a Railway cron/scheduled job, typically once per day:

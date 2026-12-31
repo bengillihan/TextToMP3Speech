@@ -36,7 +36,7 @@
                         {% endfor %}
                     </div>
                     
-                    <div class="mb-3">
+                    <div class="mb-3" id="tts-model-group">
                         <label for="tts_model" class="form-label">{{ form.tts_model.label }}</label>
                         {{ form.tts_model(class="form-select", id="tts_model") }}
                         {% for error in form.tts_model.errors %}
@@ -67,6 +67,9 @@
                         <div class="form-text">
                             Select the voice that will be used to generate the speech.
                         </div>
+                        <div class="form-text" id="michael-note" style="display:none">
+                            Michael is made on a Mac mini, so the Fast/Quality mode above doesn't apply to him.
+                        </div>
                     </div>
                     
                     <div class="mb-3">
@@ -92,6 +95,21 @@
 
 {% block extra_js %}
 <script>
+    // Michael (made on the Mac mini) has no Fast/Quality mode.
+    (function () {
+        const voice = document.getElementById('voice');
+        const group = document.getElementById('tts-model-group');
+        const note = document.getElementById('michael-note');
+        if (!voice || !group) return;
+        function sync() {
+            const mac = voice.value === 'michael';
+            group.style.display = mac ? 'none' : '';
+            if (note) note.style.display = mac ? '' : 'none';
+        }
+        voice.addEventListener('change', sync);
+        sync();
+    })();
+
     document.addEventListener('DOMContentLoaded', function() {
         const textArea = document.getElementById('text');
         const titleField = document.getElementById('title');

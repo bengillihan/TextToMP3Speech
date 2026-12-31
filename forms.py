@@ -73,6 +73,16 @@ class ConversionForm(FlaskForm):
     )
     submit = SubmitField('Convert to Speech')
 
+    def set_voice_choices(self, user):
+        """Offer Michael (made on the Mac mini) only to accounts allowed to use him.
+
+        Choices are rebuilt per request, so the server rejects a posted 'michael'
+        from anyone else with a normal "Not a valid choice" error.
+        """
+        from mac_voice import MICHAEL, MICHAEL_LABEL, allowed_for
+        if allowed_for(user):
+            self.voice.choices = list(self.voice.choices) + [(MICHAEL, MICHAEL_LABEL)]
+
 
 class PodcastPublishForm(FlaskForm):
     """Publish a finished conversion to a PodcastPal feed.
