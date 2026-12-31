@@ -2,8 +2,8 @@
 
     TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/scratch python -m unittest test_audio_cleanup
 """
-import itertools
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -92,6 +92,15 @@ class CleanupTests(unittest.TestCase):
             s['_user_id'] = str(user_id); s['_fresh'] = True
         return c
 
+    def preview_token(self, cl, query='day=2026-12-29'):
+        page = cl.get('/admin/audio-cleanup?' + query).get_data(as_text=True)
+        m = re.search(r'name="plan_token"[^>]*value="([^"]+)"', page) or re.search(r'value="([^"]+)"[^>]*name="plan_token"', page)
+        return m.group(1) if m else None
+
+    def confirm(self, cl, token, **extra):
+        data = {'plan_token': token, 'confirm': 'y'}; data.update(extra)
+        return cl.post('/admin/audio-cleanup', data=data, **{k: v for k, v in extra.items() if k == 'follow_redirects'})
+
     def reload(self, c):
         from models import Conversion
         self.db.session.expire_all()
@@ -122,9 +131,10 @@ class CleanupTests(unittest.TestCase):
     def test_post_needs_confirmation_then_deletes(self):
         c = self.conv('a.mp3', at(DAY, 9)); path = c.file_path
         cl = self.client(self.owner_id)
-        cl.post('/admin/audio-cleanup', data={'day': '2026-12-29'})
+        token = self.preview_token(cl)
+        cl.post('/admin/audio-cleanup', data={'plan_token': token})
         self.assertTrue(os.path.exists(path))
-        r = cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'})
+        r = cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'})
         self.assertEqual(r.status_code, 302)
         self.assertFalse(os.path.exists(path)); self.assertIsNone(self.reload(c).file_path)
 
@@ -198,7 +208,8 @@ class CleanupTests(unittest.TestCase):
                 self.assertIn('Deleting is switched off', page)
                 self.assertIn(f'#{stuck.id}', page); self.assertIn(f'stuck-{status}.mp3', page)
                 self.assertNotIn('Delete these', page)
-                r = cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}, follow_redirects=True)
+                token = self.ac.make_token(self.ac.build_plan(DAY), False)   # as a preview made before it started
+                r = cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'}, follow_redirects=True)
                 text = r.get_data(as_text=True)
                 self.assertIn('Nothing was deleted', text); self.assertIn(f'#{stuck.id}', text)
                 self.assertIn(status, text)
@@ -206,7 +217,7 @@ class CleanupTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(self.reload(stuck).file_path))
                 # clearing the stuck one unblocks it
                 stuck.status = 'cancelled'; self.db.session.commit()
-                cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'})
+                cl.post('/admin/audio-cleanup', data={'plan_token': self.preview_token(cl), 'confirm': 'y'})
                 self.assertIsNone(self.reload(done).file_path)
 
     def test_checks_again_right_before_deleting(self):
@@ -217,11 +228,13 @@ class CleanupTests(unittest.TestCase):
             self.ac.execute_plan(plan)
         self.assertIn(f'#{late.id}', ctx.exception.blockers[0])
         self.assertTrue(os.path.exists(self.reload(done).file_path))
-        # and through the page: the first check passes, a conversion starts, the second check stops it
+        # and through the page: the preview was fine, a conversion started before Delete was pressed
         racing = ['#99 "late one" (processing, last update 0 min ago)']
-        with patch.object(self.ac, 'blocking_conversions', side_effect=itertools.chain([[]], itertools.repeat(racing))):
-            r = self.client(self.owner_id).post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'},
-                                                follow_redirects=True)
+        cl = self.client(self.owner_id)
+        self.db.session.query(type(late)).filter_by(id=late.id).update({'status': 'cancelled'}); self.db.session.commit()
+        token = self.preview_token(cl)
+        with patch.object(self.ac, 'blocking_conversions', return_value=racing):
+            r = cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'}, follow_redirects=True)
         self.assertIn('Nothing was deleted', r.get_data(as_text=True)); self.assertIn('#99', r.get_data(as_text=True))
         self.assertTrue(os.path.exists(self.reload(done).file_path))
 
@@ -249,18 +262,99 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(running_dir))
         self.assertFalse(os.path.exists(os.path.join(self.root, 'old-work')))
 
+
+    # ---- only what the confirmed preview listed
+    def test_a_file_added_after_the_preview_survives(self):
+        shown = self.conv('shown.mp3', at(DAY, 9))
+        cl = self.client(self.owner_id)
+        token = self.preview_token(cl)
+        later = self.conv('later.mp3', at(DAY, 10))                    # appears after the preview
+        stray = self.make_file('work/new-leftover.mp3', at(DAY, 11))
+        r = cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'}, follow_redirects=True)
+        self.assertIsNone(self.reload(shown).file_path)
+        self.assertTrue(os.path.exists(self.reload(later).file_path)); self.assertTrue(os.path.exists(stray))
+        self.assertIn('Deleted 1 files', r.get_data(as_text=True))
+        self.assertIn('Left 2 files alone that were not in the preview', r.get_data(as_text=True))
+
+    def test_a_previewed_file_that_became_ineligible_is_skipped(self):
+        gone_ok = self.conv('ok.mp3', at(DAY, 9))
+        gets_pub = self.conv('now-publishing.mp3', at(DAY, 9))
+        gets_kept = self.conv('now-kept.mp3', at(DAY, 9))
+        touched = self.conv('touched.mp3', at(DAY, 9))
+        cl = self.client(self.owner_id)
+        token = self.preview_token(cl)
+        self.publication(gets_pub, registered=False)                   # a publication now needs the file
+        gets_kept.keep_forever = True; self.db.session.commit()
+        os.utime(touched.file_path, (at(DAY, 12), at(DAY, 12)))        # rewritten since the preview
+        r = cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'}, follow_redirects=True)
+        self.assertIsNone(self.reload(gone_ok).file_path)
+        for c in (gets_pub, gets_kept, touched):
+            self.assertTrue(os.path.exists(self.reload(c).file_path), c.title)
+        text = r.get_data(as_text=True)
+        self.assertIn('Deleted 1 files', text); self.assertIn('Skipped 3 previewed files', text)
+
+    def test_missing_or_tampered_token_deletes_nothing(self):
+        c = self.conv('a.mp3', at(DAY, 9)); path = c.file_path
+        cl = self.client(self.owner_id)
+        good = self.preview_token(cl)
+        other = self.conv('b.mp3', at(DAY, 9))
+        forged_payload = good.split('.')[0] + 'A.' + '.'.join(good.split('.')[1:])
+        for token in ('', None, 'garbage', good + 'x', forged_payload, good[:-3] + 'abc'):
+            with self.subTest(token=token):
+                data = {'confirm': 'y'}
+                if token is not None:
+                    data['plan_token'] = token
+                r = cl.post('/admin/audio-cleanup', data=data, follow_redirects=True)
+                self.assertIn('Nothing was deleted', r.get_data(as_text=True))
+                self.assertTrue(os.path.exists(path)); self.assertTrue(os.path.exists(self.reload(other).file_path))
+
+    def test_a_token_signed_with_another_key_or_expired_is_refused(self):
+        from itsdangerous import URLSafeTimedSerializer
+        c = self.conv('a.mp3', at(DAY, 9))
+        cl = self.client(self.owner_id)
+        forged = URLSafeTimedSerializer('some-other-secret', salt='audio-cleanup-preview').dumps(
+            {'day': '2026-12-29', 'keep': False, 'files': [[c.id, 'a.mp3', 0]]})
+        cl.post('/admin/audio-cleanup', data={'plan_token': forged, 'confirm': 'y'})
+        self.assertTrue(os.path.exists(self.reload(c).file_path))
+        token = self.preview_token(cl)
+        with patch.object(self.ac, 'TOKEN_MAX_AGE', -1):
+            cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'})
+        self.assertTrue(os.path.exists(self.reload(c).file_path))
+
+    def test_posted_day_and_checkbox_are_ignored(self):
+        old = self.conv('old.mp3', at(DAY - timedelta(days=2), 9))
+        keep = self.conv('keep.mp3', at(DAY, 9), keep=True)
+        today_file = self.conv('today.mp3', at(DAY, 9))
+        cl = self.client(self.owner_id)
+        token = self.preview_token(cl)                                  # day DAY, keep not included
+        cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y', 'day': '2026-12-27', 'include_keep': 'y'})
+        self.assertIsNone(self.reload(today_file).file_path)
+        self.assertTrue(os.path.exists(self.reload(old).file_path)); self.assertTrue(os.path.exists(self.reload(keep).file_path))
+
+    def test_include_keep_in_the_preview_carries_into_the_token(self):
+        keep = self.conv('keep.mp3', at(DAY, 9), keep=True)
+        cl = self.client(self.owner_id)
+        token = self.preview_token(cl, 'day=2026-12-29&include_keep=1')
+        cl.post('/admin/audio-cleanup', data={'plan_token': token, 'confirm': 'y'})
+        self.assertIsNone(self.reload(keep).file_path)
+
+    def test_no_token_means_no_delete_form_for_an_empty_preview(self):
+        page = self.client(self.owner_id).get('/admin/audio-cleanup?day=2026-12-29').get_data(as_text=True)
+        self.assertIn('Nothing to delete', page)
+
     # ---- who may use it
     def test_owner_only(self):
         c = self.conv('a.mp3', at(DAY, 9)); path = c.file_path
+        owner_token = self.preview_token(self.client(self.owner_id))
         for uid in (self.other_id,):
             cl = self.client(uid)
             self.assertEqual(cl.get('/admin/audio-cleanup').status_code, 404)
-            self.assertEqual(cl.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}).status_code, 404)
+            self.assertEqual(cl.post('/admin/audio-cleanup', data={'plan_token': owner_token, 'confirm': 'y'}).status_code, 404)
         from flask import g
         g.pop('_login_user', None)
         anon = self.app.test_client()
         self.assertIn(anon.get('/admin/audio-cleanup').status_code, (302, 401))
-        self.assertEqual(anon.post('/admin/audio-cleanup', data={'day': '2026-12-29', 'confirm': 'y'}).status_code in (302, 401), True)
+        self.assertEqual(anon.post('/admin/audio-cleanup', data={'plan_token': owner_token, 'confirm': 'y'}).status_code in (302, 401), True)
         self.assertTrue(os.path.exists(path))
         self.app.config['PODCAST_PUBLISHER_EMAILS'] = set()
         self.assertEqual(self.client(self.owner_id).get('/admin/audio-cleanup').status_code, 404)

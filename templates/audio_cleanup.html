@@ -27,10 +27,9 @@ Conversion records, logs, and audio already on R2/PodcastPal are never touched.<
 {% elif plan.delete %}
 <form method="post" class="card p-3">
   {{ form.hidden_tag() }}
-  <input type="hidden" name="day" value="{{ plan.day.isoformat() }}">
-  {% if form.include_keep.data %}<input type="hidden" name="include_keep" value="y">{% endif %}
   <div class="form-check mb-3"><input class="form-check-input" type="checkbox" name="confirm" id="confirm" value="y"> <label class="form-check-label" for="confirm">{{ form.confirm.label.text }}</label></div>
   <button class="btn btn-danger" type="submit">Delete these {{ plan.delete|length }} files</button>
+  <p class="text-muted small mt-2 mb-0">Only the files listed in this preview are deleted. Anything that changed since, or appeared since, is left alone.</p>
 </form>
 {% else %}<p>Nothing to delete for this day.</p>{% endif %}
 {% endblock %}
