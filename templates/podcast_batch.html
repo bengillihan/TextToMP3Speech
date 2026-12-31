@@ -24,6 +24,8 @@
 {{ form.hidden_tag() }}
 <div class="form-check">{{ form.approve_public(class_='form-check-input') }} {{ form.approve_public.label(class_='form-check-label') }}</div>
 {% for error in form.approve_public.errors %}<p class="text-danger">{{ error }}</p>{% endfor %}
+{% if voice_change %}<div class="alert alert-danger"><strong>The voice would change.</strong> {{ warning }}</div>
+<div class="form-check">{{ form.approve_voice_change(class_='form-check-input') }} {{ form.approve_voice_change.label(class_='form-check-label') }}</div>{% endif %}
 <div class="form-check">{{ form.regenerate(class_='form-check-input') }} {{ form.regenerate.label(class_='form-check-label') }}</div>
 {{ form.submit(class_='btn btn-primary mt-2') }}
 </form>

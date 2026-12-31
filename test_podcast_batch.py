@@ -65,6 +65,7 @@ class BatchTests(unittest.TestCase):
         self.patches=[patch.object(batcher.publisher,'list_feeds',return_value={'feeds':[{'id':15,'name':'Daily Bible Audio'}]}),
                       patch.object(batcher,'process_conversion',side_effect=tts),
                       patch.object(batcher.publisher,'publish',side_effect=publish)]
+        self.patches.append(patch.object(batcher,'LEGACY_BATCH_CUTOFF',__import__('datetime').datetime(2000,1,1)))
         for p in self.patches:p.start()
 
     def tearDown(self):
@@ -230,6 +231,8 @@ class BatchTests(unittest.TestCase):
         onyx=Conversion(user_id=self.user_id,title=first.title,text=first.script,voice='onyx',tts_model='tts-1',status='completed',progress=100.0)
         self.db.session.add(onyx);self.db.session.commit();first.conversion_uuid=onyx.uuid;self.db.session.commit()
         self.batcher.run_batch(id);self.db.session.expire_all()
+        self.assertIn('Michael instead',self.db.session.get(PodcastBatch,id).last_error)          # stopped for approval first
+        self.batcher.run_batch(id,False,True);self.db.session.expire_all()                      # even approved, the Onyx conversion isn't reused
         job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'paused');self.assertIn('differ from the manifest',job.last_error)
         self.assertEqual(self.tts_calls,[])
 
@@ -239,6 +242,80 @@ class BatchTests(unittest.TestCase):
         self.batcher.run_batch(id);self.db.session.expire_all()
         job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'paused');self.assertIn("Michael isn't available",job.last_error)
         self.assertEqual((self.tts_calls,self.publish_calls),([],[]))
+
+    # ---- batches saved by the old Onyx importer must not switch to Michael silently
+    def legacy(self,id):
+        """Make the saved batch look like one the old importer made (saved before the cutoff)."""
+        from models import PodcastBatch
+        import datetime as dt
+        self.batcher.LEGACY_BATCH_CUTOFF=dt.datetime.utcnow()+dt.timedelta(days=1)
+        job=self.db.session.get(PodcastBatch,id);job.created_at=dt.datetime.utcnow();self.db.session.commit()
+
+    def start_page(self,id,**extra):
+        data={'approve_public':'y'};data.update(extra)
+        with patch.object(self.batcher,'Thread') as thread:
+            resp=self.client.post(f'/podcast-batch/{id}',data=data,follow_redirects=True)
+        return resp.get_data(as_text=True),thread
+
+    def test_legacy_batch_stops_before_any_tts_and_says_the_voice_would_change(self):
+        from models import PodcastBatch
+        id=self.preview();self.legacy(id)
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        job=self.db.session.get(PodcastBatch,id)
+        self.assertEqual(job.status,'paused');self.assertIn('Michael instead',job.last_error)
+        self.assertEqual((self.tts_calls,self.publish_calls),([],[]))
+        page=self.client.get(f'/podcast-batch/{id}').get_data(as_text=True)
+        self.assertIn('The voice would change',page);self.assertIn('I approve the voice change',page)
+
+    def test_start_button_without_approval_does_not_launch_and_with_approval_does(self):
+        id=self.preview();self.legacy(id)
+        text,thread=self.start_page(id)
+        thread.assert_not_called();self.assertIn('Not started',text)
+        text,thread=self.start_page(id,approve_voice_change='y')
+        thread.assert_called_once();self.assertEqual(thread.call_args.kwargs['args'],(id,False,True))
+
+    def test_approved_run_proceeds_in_michael_and_is_not_asked_again(self):
+        from models import Conversion,PodcastBatch
+        id=self.preview();self.legacy(id)
+        self.batcher.run_batch(id,False,True);self.db.session.expire_all()
+        job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'complete',job.last_error)
+        self.assertEqual(self.tts_voices,['michael','michael'])
+        # a half-done approved batch: a Michael conversion is linked, so no second approval is required
+        id2=self.preview_second()
+        self.legacy(id2)
+        first=self.db.session.get(PodcastBatch,id2).items.order_by(self.batcher.PodcastBatchItem.release_at_utc).first()
+        mc=Conversion(user_id=self.user_id,title=first.title,text=first.script,voice='michael',tts_model='tts-1',status='failed')
+        self.db.session.add(mc);self.db.session.commit();first.conversion_uuid=mc.uuid;self.db.session.commit()
+        self.assertFalse(self.batcher.voice_change_needs_approval(self.db.session.get(PodcastBatch,id2)))
+        text,thread=self.start_page(id2);thread.assert_called_once()
+
+    def preview_second(self):
+        from models import PodcastBatch
+        raw=self.archive(edit=lambda r:[x.update(title=x['title']+' B',date=(__import__('datetime').datetime.strptime(x['date'],'%Y-%m-%d')+__import__('datetime').timedelta(days=30)).strftime('%Y-%m-%d')) for x in r])
+        resp=self.client.post('/podcast-batch',data={'archive':(io.BytesIO(raw),'b.zip')},content_type='multipart/form-data')
+        self.assertEqual(resp.status_code,302);self.db.session.expire_all()
+        return PodcastBatch.query.filter_by(user_id=self.user_id).order_by(PodcastBatch.id.desc()).first().id
+
+    def test_a_batch_with_an_onyx_conversion_is_legacy_even_if_saved_after_the_cutoff(self):
+        from models import Conversion,PodcastBatch
+        id=self.preview();job=self.db.session.get(PodcastBatch,id)
+        self.assertFalse(self.batcher.voice_change_needs_approval(job))           # new batch (cutoff in the past)
+        first=job.items.order_by(self.batcher.PodcastBatchItem.release_at_utc).first()
+        onyx=Conversion(user_id=self.user_id,title=first.title,text=first.script,voice='onyx',tts_model='tts-1',status='failed')
+        self.db.session.add(onyx);self.db.session.commit();first.conversion_uuid=onyx.uuid;self.db.session.commit()
+        self.assertTrue(self.batcher.voice_change_needs_approval(job))
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        self.assertEqual(self.db.session.get(PodcastBatch,id).status,'paused');self.assertEqual(self.tts_calls,[])
+
+    def test_new_batches_and_finished_batches_are_not_asked(self):
+        from models import PodcastBatch
+        id=self.preview();job=self.db.session.get(PodcastBatch,id)
+        self.assertFalse(self.batcher.voice_change_needs_approval(job))
+        page=self.client.get(f'/podcast-batch/{id}').get_data(as_text=True)
+        self.assertNotIn('The voice would change',page)
+        text,thread=self.start_page(id);thread.assert_called_once()
+        self.legacy(id);job=self.db.session.get(PodcastBatch,id);job.status='complete';self.db.session.commit()
+        self.assertFalse(self.batcher.voice_change_needs_approval(job))
 
     def test_unauthorized_feed_and_user(self):
         from models import User

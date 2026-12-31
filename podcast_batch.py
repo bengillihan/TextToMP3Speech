@@ -10,6 +10,7 @@ import hashlib
 import io
 import logging
 import os
+from datetime import datetime
 from pathlib import PurePosixPath
 from threading import Lock, Thread
 from zipfile import BadZipFile, ZipFile
@@ -47,8 +48,36 @@ class UploadForm(FlaskForm):
     submit = SubmitField('Preview batch')
 
 
+# Batches saved before this moment were planned for the old Onyx importer (Jan 6 2027 00:00 Pacific,
+# the day Michael replaces the OpenAI voices). Starting one would change its voice, so it needs an
+# explicit approval. No database change: the signal is created_at plus the voices of linked conversions.
+LEGACY_BATCH_CUTOFF = datetime(2027, 1, 6, 8, 0)      # UTC
+
+VOICE_CHANGE_WARNING = ('This batch was saved before Michael became the voice, so its episodes were planned for Onyx. '
+                        'Starting it would read the remaining episodes in Michael instead. '
+                        'Tick "I approve the voice change" to continue.')
+
+
+def voice_change_needs_approval(batch):
+    """True for a saved batch from the old Onyx importer that hasn't yet been approved for Michael.
+
+    Legacy: created before the cutoff, or any item is linked to a conversion that isn't Michael.
+    Already approved: some item is linked to a Michael conversion (only an approved run makes one).
+    """
+    if batch.status == 'complete':
+        return False
+    uuids = [u for (u,) in batch.items.with_entities(PodcastBatchItem.conversion_uuid)
+             .filter(PodcastBatchItem.conversion_uuid.isnot(None)).all()]
+    voices = {v for (v,) in Conversion.query.with_entities(Conversion.voice)
+              .filter(Conversion.user_id == batch.user_id, Conversion.uuid.in_(uuids)).all()} if uuids else set()
+    if mac_voice.MICHAEL in voices:
+        return False
+    return batch.created_at < LEGACY_BATCH_CUTOFF or bool(voices)
+
+
 class StartForm(FlaskForm):
     approve_public = BooleanField('I reviewed the feed and approve link-accessible audio and TTS usage', validators=[DataRequired()])
+    approve_voice_change = BooleanField('I approve the voice change: read the remaining episodes in Michael instead of Onyx')
     regenerate = BooleanField('Allow retry of a failed or interrupted conversion (may incur additional TTS usage)')
     submit = SubmitField('Start / resume')
 
@@ -197,12 +226,14 @@ def podcast_batch_detail(batch_id):
             return redirect(url_for('podcast_batch_detail',batch_id=batch_id))
         if form.validate_on_submit():
             # Never mutate credentials, storage or production feeds; the worker rechecks permissions.
-            if batch.status != 'complete':
-                Thread(target=run_batch,args=(batch.id,bool(form.regenerate.data)),daemon=True).start()
+            if batch.status != 'complete' and voice_change_needs_approval(batch) and not form.approve_voice_change.data:
+                flash('Not started. ' + VOICE_CHANGE_WARNING, 'warning')
+            elif batch.status != 'complete':
+                Thread(target=run_batch,args=(batch.id,bool(form.regenerate.data),bool(form.approve_voice_change.data)),daemon=True).start()
                 flash('Batch start requested. Refresh this page for progress.','info')
             return redirect(url_for('podcast_batch_detail',batch_id=batch_id))
     items = batch.items.order_by(PodcastBatchItem.release_at_utc).all()
-    return render_template('podcast_batch.html',form=form,batch=batch,items=items,
+    return render_template('podcast_batch.html',form=form,batch=batch,items=items,voice_change=voice_change_needs_approval(batch),warning=VOICE_CHANGE_WARNING,
                            total_chars=sum(len(i.script) for i in items),to_pacific=publisher.utc_naive_to_pacific)
 
 
@@ -310,7 +341,7 @@ def complete_item(batch,item,regenerate):
     db.session.commit()
 
 
-def run_batch(batch_id,regenerate=False):
+def run_batch(batch_id,regenerate=False,voice_change_approved=False):
     """Serial runner survives page closure; explicit resume after restart.
 
     PostgreSQL session lock prevents duplicate work across Gunicorn workers or
@@ -337,6 +368,8 @@ def run_batch(batch_id,regenerate=False):
                     raise ManifestError('Batch publishing or target feed no longer available.')
                 if not mac_voice.allowed_for(db.session.get(User,batch.user_id)):
                     raise ManifestError("Michael isn't available for this account, so nothing was rendered. Check the MAC_VOICE settings.")
+                if not voice_change_approved and voice_change_needs_approval(batch):
+                    raise ManifestError(VOICE_CHANGE_WARNING)
                 batch.status='running'
                 batch.pause_requested=False
                 batch.last_error=None
