@@ -2,7 +2,10 @@
 
 /admin/audio-cleanup shows a dry-run for one Pacific-time day (default: today):
 which audio files were created that day and which would be kept and why. Pressing
-"Delete" recomputes the plan on the server and removes those files.
+"Delete" recomputes the plan on the server, but removes only files that were in the preview
+you confirmed (the page carries a signed list of them) and are still eligible right now.
+A file the preview didn't show is never deleted, and a previewed file that has changed or
+become ineligible is skipped. A missing or tampered list deletes nothing.
 
 * Only the owner (an address in PODCAST_PUBLISHER_EMAILS) can open it; everyone else gets a 404.
 * Deleting a conversion's MP3 also clears its file_path, exactly like the app's own cleanup,
@@ -28,8 +31,9 @@ from zoneinfo import ZoneInfo
 from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 from flask_wtf import FlaskForm
-from wtforms import BooleanField, DateField, SubmitField
-from wtforms.validators import DataRequired, Optional
+from itsdangerous import BadData, URLSafeTimedSerializer
+from wtforms import BooleanField, DateField, HiddenField, SubmitField
+from wtforms.validators import Optional
 
 from app import app, db
 from models import Conversion, PodcastPublication
@@ -37,6 +41,7 @@ from models import Conversion, PodcastPublication
 logger = logging.getLogger(__name__)
 PACIFIC = ZoneInfo('America/Los_Angeles')
 RECENT_SECONDS = 600
+TOKEN_MAX_AGE = 3600            # a preview can be confirmed for one hour
 
 
 def is_owner(user):
@@ -147,6 +152,62 @@ def build_plan(day, include_keep=False, now=None):
     return plan
 
 
+def _serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt='audio-cleanup-preview')
+
+
+def _root():
+    return os.path.realpath(app.config['AUDIO_STORAGE_PATH'])
+
+
+def _entry_key(conv_id, path, mtime):
+    return [conv_id, os.path.relpath(path, _root()), round(mtime, 3)]
+
+
+def make_token(plan, include_keep):
+    """Signed record of exactly the files the preview listed (and the day / checkbox it used)."""
+    files = [_entry_key(cid, path, os.path.getmtime(path)) for cid, path, _size, _label in plan.delete
+             if os.path.exists(path)]
+    return _serializer().dumps({'day': plan.day.isoformat(), 'keep': bool(include_keep), 'files': files})
+
+
+class BadToken(Exception):
+    pass
+
+
+def confirmed_plan(token, now=None):
+    """Rebuild the plan now and narrow it to what the confirmed preview listed.
+
+    Returns (plan, skipped, unshown): files left out because they changed or are no longer
+    eligible, and files that would qualify now but weren't in the preview (never deleted).
+    Raises BadToken if the token is missing, forged or too old.
+    """
+    try:
+        data = _serializer().loads(token or '', max_age=TOKEN_MAX_AGE)
+        day = date.fromisoformat(data['day'])
+        include_keep = bool(data['keep'])
+        approved = {(f[0], f[1], f[2]) for f in data['files']}
+    except (BadData, KeyError, TypeError, ValueError, IndexError):
+        raise BadToken('This preview is missing, damaged or too old. Open the preview again.')
+    current = build_plan(day, include_keep=include_keep, now=now)
+    plan = Plan(day=day)
+    seen = set()
+    unshown = 0
+    for entry in current.delete:
+        cid, path, size, _label = entry
+        try:
+            key = tuple(_entry_key(cid, path, os.path.getmtime(path)))
+        except OSError:
+            continue
+        if key in approved:
+            plan.delete.append(entry)
+            plan.bytes += size
+            seen.add(key)
+        else:
+            unshown += 1
+    return plan, len(approved) - len(seen), unshown
+
+
 def execute_plan(plan):
     """Delete the planned files. Returns (files removed, bytes freed).
 
@@ -156,7 +217,7 @@ def execute_plan(plan):
     blockers = blocking_conversions()
     if blockers:
         raise CleanupBlocked(blockers)
-    root = os.path.realpath(app.config['AUDIO_STORAGE_PATH'])
+    root = _root()
     removed = freed = 0
     cleared = []
     touched = set()                      # folders we took a file out of
@@ -192,7 +253,8 @@ def execute_plan(plan):
 
 
 class CleanupForm(FlaskForm):
-    day = DateField('Day (Pacific time)', validators=[DataRequired()], format='%Y-%m-%d')
+    day = DateField('Day (Pacific time)', validators=[Optional()], format='%Y-%m-%d')
+    plan_token = HiddenField()
     include_keep = BooleanField('Also delete conversions marked "Keep until I delete it"')
     confirm = BooleanField('I understand this permanently deletes these files from the server', validators=[Optional()])
     submit = SubmitField('Delete these files')
@@ -209,22 +271,30 @@ def audio_cleanup_page():
     _owner_only()
     form = CleanupForm()
     if request.method == 'POST':
-        if form.validate_on_submit():
-            plan = build_plan(form.day.data, include_keep=bool(form.include_keep.data))
-            if not form.confirm.data:
-                flash('Tick the confirmation box to delete.', 'warning')
-            else:
-                try:
-                    blockers = blocking_conversions()
-                    if blockers:
-                        raise CleanupBlocked(blockers)
-                    removed, freed = execute_plan(plan)
-                    flash(f'Deleted {removed} files ({freed / 1048576:.1f} MB).', 'success')
-                except CleanupBlocked as blocked:
-                    flash('Nothing was deleted. A conversion is still running: ' + '; '.join(blocked.blockers), 'danger')
-            return redirect(url_for('audio_cleanup_page', day=form.day.data.isoformat(),
-                                    include_keep='1' if form.include_keep.data else ''))
-        flash('Pick a valid day.', 'danger')
+        # The day and the checkbox come from the signed preview, never from the posted form.
+        if not form.validate_on_submit():
+            flash('The page expired. Open the preview again.', 'danger')
+            return redirect(url_for('audio_cleanup_page'))
+        try:
+            plan, skipped, unshown = confirmed_plan(form.plan_token.data)
+        except BadToken as bad:
+            flash(f'Nothing was deleted. {bad}', 'danger')
+            return redirect(url_for('audio_cleanup_page'))
+        back = url_for('audio_cleanup_page', day=plan.day.isoformat())
+        if not form.confirm.data:
+            flash('Tick the confirmation box to delete.', 'warning')
+            return redirect(back)
+        try:
+            removed, freed = execute_plan(plan)
+            note = f'Deleted {removed} files ({freed / 1048576:.1f} MB).'
+            if skipped:
+                note += f' Skipped {skipped} previewed files that changed or are no longer eligible.'
+            if unshown:
+                note += f' Left {unshown} files alone that were not in the preview.'
+            flash(note, 'success')
+        except CleanupBlocked as blocked:
+            flash('Nothing was deleted. A conversion is still running: ' + '; '.join(blocked.blockers), 'danger')
+        return redirect(back)
     try:
         day = datetime.strptime(request.args.get('day', ''), '%Y-%m-%d').date()
     except ValueError:
@@ -232,5 +302,6 @@ def audio_cleanup_page():
     include_keep = bool(request.args.get('include_keep'))
     form.day.data, form.include_keep.data = day, include_keep
     plan = build_plan(day, include_keep=include_keep)
+    form.plan_token.data = make_token(plan, include_keep)      # rendered by form.hidden_tag()
     return render_template('audio_cleanup.html', form=form, plan=plan, megabytes=plan.bytes / 1048576,
                            blockers=blocking_conversions())
