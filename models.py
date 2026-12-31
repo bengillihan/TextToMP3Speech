@@ -110,6 +110,8 @@ class Conversion(db.Model):
 
     @property
     def tts_model_label(self):
+        if self.voice == 'michael':  # Fast/Quality doesn't apply to the Mac mini voice
+            return 'Mac mini voice'
         return TTS_MODEL_LABELS.get(normalize_tts_model(self.tts_model), 'Fast')
 
     @property

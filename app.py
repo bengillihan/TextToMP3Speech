@@ -127,6 +127,18 @@ app.config["TTS_MAX_PARALLEL_CHUNKS"] = _env_int(
     maximum=4,
 )
 
+# Michael: a voice made on the owner's Mac mini. Off unless all four are set;
+# only offered to the e-mail addresses listed in MAC_VOICE_EMAILS.
+app.config["MAC_VOICE_URL"] = (os.environ.get("MAC_VOICE_URL") or "").strip().rstrip("/") or None
+app.config["MAC_VOICE_KEY"] = os.environ.get("MAC_VOICE_KEY") or None
+app.config["MAC_VOICE_CF_ID"] = os.environ.get("MAC_VOICE_CF_ID") or None
+app.config["MAC_VOICE_CF_SECRET"] = os.environ.get("MAC_VOICE_CF_SECRET") or None
+app.config["MAC_VOICE_EMAILS"] = {
+    email.strip().lower()
+    for email in os.environ.get("MAC_VOICE_EMAILS", "").split(",")
+    if email.strip()
+}
+
 # Podcast publishing (R2 + PodcastPal). Everything is opt-in and off by default.
 app.config["PODCAST_PUBLISHING_ENABLED"] = _env_flag("PODCAST_PUBLISHING_ENABLED", False)
 app.config["PODCAST_BATCH_ENABLED"] = _env_flag("PODCAST_BATCH_ENABLED", False)

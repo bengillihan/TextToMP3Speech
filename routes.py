@@ -28,6 +28,7 @@ from models import (
     retention_settings_from_policy,
 )
 from tts_converter import process_conversion, cancel_conversion
+from mac_voice import MICHAEL
 from utils import (
     claim_stale_pending_conversion_for_restart,
     cleanup_expired_conversions,
@@ -174,7 +175,9 @@ def dashboard():
 @login_required
 def convert():
     form = ConversionForm()
+    form.set_voice_choices(current_user)
     if form.validate_on_submit():
+        uses_mac_voice = form.voice.data == MICHAEL
         # Use the first line of text as the title if no title was provided
         title = form.title.data
         if not title.strip():
@@ -206,10 +209,11 @@ def convert():
             db.session.commit()
             logger.info(f"Conversion record created with ID: {conversion.id}")
             
-            # Check if OpenAI API key is available
+            # Check if OpenAI API key is available (Michael is made on the Mac mini and doesn't use it)
             api_key = app.config.get("OPENAI_API_KEY")
-            logger.info(f"OpenAI API key status: {'Available' if api_key else 'Missing'}")
-            if not api_key:
+            if not uses_mac_voice:
+                logger.info(f"OpenAI API key status: {'Available' if api_key else 'Missing'}")
+            if not uses_mac_voice and not api_key:
                 logger.error("OpenAI API key is missing")
                 flash('Conversion failed: OpenAI API key is missing. Please contact the administrator.', 'danger')
                 conversion.status = 'failed'
@@ -222,7 +226,7 @@ def convert():
                 return redirect(url_for('conversions'))
             
             # Verify key format looks valid (without revealing it)
-            if not api_key.startswith('sk-'):
+            if not uses_mac_voice and not api_key.startswith('sk-'):
                 logger.error("OpenAI API key format appears invalid")
                 flash('Conversion failed: OpenAI API key format is invalid. Please contact the administrator.', 'danger')
                 conversion.status = 'failed'

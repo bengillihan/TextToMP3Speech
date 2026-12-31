@@ -10,7 +10,8 @@ from threading import Thread
 # Import the OpenAI client - using the latest SDK
 from openai import AsyncOpenAI
 from app import app, db
-from models import Conversion, ConversionMetrics, APILog, normalize_tts_model
+from models import Conversion, ConversionMetrics, APILog, User, normalize_tts_model
+import mac_voice
 
 # Uses the root logging config from app.py (LOG_LEVEL env var)
 logger = logging.getLogger(__name__)
@@ -265,8 +266,22 @@ async def _process_conversion(conversion_id):
         # Set up OpenAI client with timeout
         try:
             # Try to get API key from Flask config first, then fall back to environment
-            api_key = app.config.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
-            if not api_key:
+            uses_mac_voice = conversion.voice == mac_voice.MICHAEL
+            if uses_mac_voice:
+                # Michael is made on the Mac mini: no OpenAI key needed, but the account
+                # is checked here too, not only on the form.
+                owner = db.session.get(User, conversion.user_id)
+                if not mac_voice.allowed_for(owner):
+                    error_message = mac_voice.NOT_AVAILABLE_MESSAGE
+                    logger.error(f"Michael refused for conversion {conversion_id}")
+                    conversion.status = 'failed'
+                    db.session.add(APILog(conversion_id=conversion_id, type='error', message=error_message))
+                    db.session.commit()
+                    return
+                api_key = None
+            else:
+                api_key = app.config.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            if not uses_mac_voice and not api_key:
                 error_message = "OpenAI API key is missing from both Flask config and environment"
                 logger.error(error_message)
                 conversion.status = 'failed'
@@ -279,10 +294,13 @@ async def _process_conversion(conversion_id):
                 return
                 
             logger.debug("Initializing AsyncOpenAI client")
-            client = AsyncOpenAI(
-                api_key=api_key,
-                timeout=60.0  # 60 second timeout for API calls
-            )
+            if uses_mac_voice:
+                client = mac_voice.make_client()
+            else:
+                client = AsyncOpenAI(
+                    api_key=api_key,
+                    timeout=60.0  # 60 second timeout for API calls
+                )
             logger.debug("AsyncOpenAI client created with timeout settings")
         except Exception as e:
             error_message = f"Failed to initialize AsyncOpenAI client: {str(e)}"
@@ -320,11 +338,18 @@ async def _process_conversion(conversion_id):
                 total_chunks,
                 max_parallel_calls,
             )
-            for i, chunk in enumerate(chunks):
-                tasks.append(process_with_semaphore(i, chunk))
+            if not uses_mac_voice:
+                for i, chunk in enumerate(chunks):
+                    tasks.append(process_with_semaphore(i, chunk))
             
             # Wait for all tasks to complete
-            await asyncio.gather(*tasks)
+            if uses_mac_voice:
+                # One piece at a time, stopping at the first failure. (Pieces are also
+                # serialized across conversions inside mac_voice.)
+                for i, chunk in enumerate(chunks):
+                    await process_chunk(client, conversion_id, i, chunk, audio_dir, temp_audio_files)
+            else:
+                await asyncio.gather(*tasks)
             
             # Update API time in metrics
             api_end = time.time()
@@ -464,7 +489,7 @@ async def _process_conversion(conversion_id):
             db.session.add(APILog(
                 conversion_id=conversion_id,
                 type='error',
-                message=f"Error during conversion: {str(e)}"
+                message=mac_voice.failure_text("Error during conversion: ", e)
             ))
             db.session.commit()
             
@@ -496,8 +521,9 @@ async def process_chunk(client, conversion_id, chunk_index, text, audio_dir, tem
             tts_model = normalize_tts_model(conversion.tts_model)
             logger.debug(f"Using voice '{voice}' and model '{tts_model}' for chunk {chunk_index}")
             
+            uses_mac_voice = voice == mac_voice.MICHAEL
             api_key = app.config.get("OPENAI_API_KEY")
-            if not api_key:
+            if not uses_mac_voice and not api_key:
                 error_msg = "OpenAI API key is missing"
                 logger.error(error_msg)
                 raise ValueError(error_msg)
@@ -534,13 +560,21 @@ async def process_chunk(client, conversion_id, chunk_index, text, audio_dir, tem
                             if os.path.exists(temp_file_path):
                                 os.remove(temp_file_path)
 
-                            status_code = await stream_tts_chunk_to_file(
-                                client,
-                                tts_model=tts_model,
-                                voice=voice,
-                                text=text,
-                                output_path=temp_file_path,
-                            )
+                            if uses_mac_voice:
+                                status_code = await mac_voice.stream_chunk_to_file(
+                                    client,
+                                    text=text,
+                                    output_path=temp_file_path,
+                                    should_cancel=lambda: should_cancel(conversion_id),
+                                )
+                            else:
+                                status_code = await stream_tts_chunk_to_file(
+                                    client,
+                                    tts_model=tts_model,
+                                    voice=voice,
+                                    text=text,
+                                    output_path=temp_file_path,
+                                )
                             logger.debug(
                                 "Streaming TTS API call succeeded for chunk %s with status %s",
                                 chunk_index,
@@ -656,7 +690,7 @@ async def process_chunk(client, conversion_id, chunk_index, text, audio_dir, tem
             db.session.add(APILog(
                 conversion_id=conversion_id,
                 type='error',
-                message=f"Error processing chunk {chunk_index}: {str(e)}",
+                message=mac_voice.failure_text(f"Error processing chunk {chunk_index}: ", e),
                 chunk_index=chunk_index
             ))
             db.session.commit()
