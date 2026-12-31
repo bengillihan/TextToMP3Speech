@@ -165,7 +165,7 @@ class MacVoiceTests(unittest.TestCase):
         return client
 
     def form(self, **over):
-        data = dict(title='Hello', text='Some words to read.', voice='michael', tts_model='tts-1', retention_policy='30')
+        data = dict(title='Hello', text='Some words to read.', voice='michael', retention_policy='30')
         data.update(over)
         return data
 
@@ -180,11 +180,22 @@ class MacVoiceTests(unittest.TestCase):
         self.assertFalse(self.mv.allowed_for(self.other))
         self.assertFalse(self.mv.allowed_for(None))
 
-    def test_page_offers_michael_only_to_listed_email_when_configured(self):
-        self.assertIn('value="michael"', self.login(self.mike_id).get('/convert').get_data(as_text=True))
-        self.assertNotIn('value="michael"', self.login(self.other_id).get('/convert').get_data(as_text=True))
+    def test_page_offers_only_michael_as_the_default_to_listed_email(self):
+        html = self.login(self.mike_id).get('/convert').get_data(as_text=True)
+        self.assertIn('<option selected value="michael">', html)
+        for gone in ('value="onyx"', 'value="alloy"', 'value="echo"', 'value="fable"', 'value="nova"',
+                     'value="shimmer"', 'id="tts_model"', 'Conversions are paused'):
+            self.assertNotIn(gone, html)
+
+    def test_page_is_paused_for_other_accounts_and_when_unconfigured(self):
+        html = self.login(self.other_id).get('/convert').get_data(as_text=True)
+        self.assertIn('Conversions are paused', html)
+        self.assertNotIn('value="michael"', html)
+        self.assertNotIn('value="onyx"', html)
         self.app.config['MAC_VOICE_URL'] = None
-        self.assertNotIn('value="michael"', self.login(self.mike_id).get('/convert').get_data(as_text=True))
+        html = self.login(self.mike_id).get('/convert').get_data(as_text=True)
+        self.assertIn('Conversions are paused', html)
+        self.assertNotIn('value="michael"', html)
 
     def test_server_rejects_michael_from_other_accounts_and_when_unconfigured(self):
         from models import Conversion
@@ -210,18 +221,14 @@ class MacVoiceTests(unittest.TestCase):
             with client.session_transaction() as s:
                 self.assertFalse([m for _, m in s.get('_flashes', []) if 'API key' in m])
 
-    def test_other_voices_still_need_the_openai_key(self):
-        with patch.object(self.routes, 'process_conversion') as started:
-            self.login(self.mike_id).post('/convert', data=self.form(voice='onyx'))
-        started.assert_not_called()
+    def test_openai_voices_are_rejected_by_the_form_for_everyone(self):
         from models import Conversion
-        c = Conversion.query.filter_by(user_id=self.mike_id, voice='onyx').first(); self.convs.append(c.id)
-        self.assertEqual(c.status, 'failed')
-        self.assertEqual(self.latest_error(c.id), 'OpenAI API key is missing')
-        self.app.config['OPENAI_API_KEY'] = 'not-an-sk-key'
-        self.login(self.mike_id).post('/convert', data=self.form(voice='onyx', title='again'))
-        c2 = Conversion.query.filter_by(user_id=self.mike_id, title='again').first(); self.convs.append(c2.id)
-        self.assertEqual(self.latest_error(c2.id), 'OpenAI API key format appears invalid')
+        before = Conversion.query.count()
+        for uid in (self.mike_id, self.other_id):
+            r = self.login(uid).post('/convert', data=self.form(voice='onyx'))
+            self.assertEqual(r.status_code, 200)
+            self.assertIn('Not a valid choice', r.get_data(as_text=True))
+        self.assertEqual(Conversion.query.count(), before)
 
     def test_processing_rechecks_the_account(self):
         c = self.run_conversion('Words to read.', user_id=self.other_id)

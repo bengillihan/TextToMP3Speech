@@ -58,10 +58,10 @@ class ConversionForm(FlaskForm):
                            ('fable', 'Fable - Smooth narrative voice'),
                            ('nova', 'Nova - Warm and pleasant'),
                            ('shimmer', 'Shimmer - Clear, bright, and engaging')
-                       ], default='onyx')
+                       ], default='michael')
     tts_model = SelectField(
         'Conversion Mode',
-        validators=[DataRequired()],
+        validators=[Optional()],  # no longer shown: Michael has no Fast/Quality mode
         choices=TTS_MODEL_CHOICES,
         default=TTS_MODEL_FAST,
     )
@@ -74,14 +74,16 @@ class ConversionForm(FlaskForm):
     submit = SubmitField('Convert to Speech')
 
     def set_voice_choices(self, user):
-        """Offer Michael (made on the Mac mini) only to accounts allowed to use him.
+        """After OpenAI's TTS models shut down (Jan 6, 2027) Michael is the only voice.
 
-        Choices are rebuilt per request, so the server rejects a posted 'michael'
-        from anyone else with a normal "Not a valid choice" error.
+        He is offered only to accounts allowed to use him (see mac_voice); everyone
+        else gets no choices, so the server rejects any posted voice. He is the
+        default, and the Fast/Quality mode no longer applies.
         """
         from mac_voice import MICHAEL, MICHAEL_LABEL, allowed_for
-        if allowed_for(user):
-            self.voice.choices = list(self.voice.choices) + [(MICHAEL, MICHAEL_LABEL)]
+        self.voice.choices = [(MICHAEL, MICHAEL_LABEL)] if allowed_for(user) else []
+        if self.voice.choices and not self.is_submitted():
+            self.voice.data = MICHAEL
 
 
 class PodcastPublishForm(FlaskForm):
