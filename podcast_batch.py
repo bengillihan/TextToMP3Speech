@@ -26,6 +26,7 @@ from wtforms.validators import DataRequired
 from app import app, db
 from models import (Conversion, PodcastBatch, PodcastBatchItem, PodcastPublication,
                     TTS_MODEL_FAST, User)
+import mac_voice
 import podcast_publisher as publisher
 from tts_converter import process_conversion
 
@@ -77,7 +78,7 @@ def parse_archive(raw):
             except KeyError:
                 raise ManifestError('Missing batch_manifest.csv.') from None
             reader = csv.DictReader(io.StringIO(manifest))
-            required = {'date','time_local','timezone','feed_id','title','description','voice','quality','repeat_annually','transcript_file','sha256'}
+            required = {'date','time_local','timezone','feed_id','title','description','voice','repeat_annually','transcript_file','sha256'}  # 'quality' is optional and ignored
             if not reader.fieldnames or not required.issubset(reader.fieldnames):
                 raise ManifestError('Manifest is missing required columns.')
             if len(set(reader.fieldnames)) != len(reader.fieldnames):
@@ -93,8 +94,8 @@ def parse_archive(raw):
                     if feed_id <= 0 or row['timezone'] != 'America/Los_Angeles':
                         raise ValueError()
                     release = publisher.parse_pacific_local(row['date']+'T'+row['time_local'])
-                    if row['voice'] != 'onyx' or row['quality'] != 'fast':
-                        raise ManifestError(f'Row {line}: this batch importer supports Onyx Fast only.')
+                    if row['voice'] != mac_voice.MICHAEL:
+                        raise ManifestError(f"Row {line}: new batches are read by the voice 'michael' (the quality column is ignored).")
                     if row['repeat_annually'].lower() not in ('true','false'):
                         raise ValueError()
                     if release in release_dates:
@@ -253,7 +254,7 @@ def complete_item(batch,item,regenerate):
     else:
         candidates=Conversion.query.filter_by(user_id=batch.user_id,title=item.title).all()
         if candidates:
-            exact=[c for c in candidates if c.text==item.script and c.voice=='onyx' and c.tts_model==TTS_MODEL_FAST]
+            exact=[c for c in candidates if c.text==item.script and c.voice==mac_voice.MICHAEL]
             if len(exact)!=1:
                 raise ManifestError('Existing title is ambiguous or has different transcript; review conversions.')
             conv=exact[0]
@@ -263,10 +264,10 @@ def complete_item(batch,item,regenerate):
     if conv and conv.status=='processing' and (not item.conversion_uuid or not regenerate):
         raise ManifestError('Existing conversion is marked processing; review it and explicitly approve interrupted-audio retry.')
     if fresh:
-        conv=Conversion(user_id=batch.user_id,title=item.title,text=item.script,voice='onyx',tts_model=TTS_MODEL_FAST,status='pending')
+        conv=Conversion(user_id=batch.user_id,title=item.title,text=item.script,voice=mac_voice.MICHAEL,tts_model=TTS_MODEL_FAST,status='pending')  # the model field is unused for Michael
         db.session.add(conv)
         db.session.flush()
-    elif conv.text!=item.script or conv.voice!='onyx' or conv.tts_model!=TTS_MODEL_FAST:
+    elif conv.text!=item.script or conv.voice!=mac_voice.MICHAEL:
         raise ManifestError('Existing conversion settings or text differ from the manifest.')
     item.conversion_uuid=conv.uuid
     item.status='processing'
@@ -274,8 +275,6 @@ def complete_item(batch,item,regenerate):
     if conv.status!='completed' or not conv.file_path or not os.path.isfile(conv.file_path):
         if not fresh and not regenerate:
             raise ManifestError('Previous conversion failed, was interrupted or has no local MP3. Review and approve regeneration explicitly.')
-        if not app.config.get('OPENAI_API_KEY','') or not app.config['OPENAI_API_KEY'].startswith('sk-'):
-            raise ManifestError('OpenAI key is not configured correctly.')
         # One conversion at a time. The existing TTS worker keeps its own app context.
         conv.status='pending'
         db.session.commit()
@@ -336,6 +335,8 @@ def run_batch(batch_id,regenerate=False):
                     return
                 if not batch_available(db.session.get(User,batch.user_id)) or not feed_for(batch.feed_id):
                     raise ManifestError('Batch publishing or target feed no longer available.')
+                if not mac_voice.allowed_for(db.session.get(User,batch.user_id)):
+                    raise ManifestError("Michael isn't available for this account, so nothing was rendered. Check the MAC_VOICE settings.")
                 batch.status='running'
                 batch.pause_requested=False
                 batch.last_error=None

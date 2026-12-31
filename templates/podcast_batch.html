@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Podcast batches</h1>
 {% if not batch %}
-<p>Upload a ZIP with <code>batch_manifest.csv</code> and UTF-8 files in <code>transcripts/</code>. The preview does not generate or publish audio. This version uses Onyx Fast and Pacific release times.</p>
+<p>Upload a ZIP with <code>batch_manifest.csv</code> and UTF-8 files in <code>transcripts/</code>. The preview does not generate or publish audio. Episodes are read by Michael (made on the Mac mini) and use Pacific release times; the Mac mini must be on and signed in while the batch runs.</p>
 <form method="post" enctype="multipart/form-data" class="card p-3 mb-4">
   {{ form.hidden_tag() }}
   {{ form.archive.label(class_='form-label') }} {{ form.archive(class_='form-control', accept='.zip') }}

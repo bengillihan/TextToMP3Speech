@@ -30,7 +30,8 @@ class BatchTests(unittest.TestCase):
         self.app,self.db,self.batcher=app,db,batcher
         self.ctx=app.app_context(); self.ctx.push()
         app.config.update(TESTING=True,WTF_CSRF_ENABLED=False,PODCAST_BATCH_ENABLED=True,
-                          OPENAI_API_KEY='sk-test-only')
+                          OPENAI_API_KEY=None,MAC_VOICE_URL='https://voice.example.test/v1',MAC_VOICE_KEY='k'*40,
+                          MAC_VOICE_CF_ID='id.access',MAC_VOICE_CF_SECRET='s'*40,MAC_VOICE_EMAILS={'me@example.test'})
         db.create_all()
         self.user=User(username=uuid.uuid4().hex,email='me@example.test')
         # Prior test's user email must be distinct in throwaway db.
@@ -42,10 +43,10 @@ class BatchTests(unittest.TestCase):
         with self.client.session_transaction() as s:
             s['_user_id']=str(self.user_id);s['_fresh']=True
         self.tmp=tempfile.TemporaryDirectory()
-        self.tts_calls=[];self.publish_calls=[];self.fail_tts=False;self.fail_publish=False
+        self.tts_calls=[];self.tts_voices=[];self.publish_calls=[];self.fail_tts=False;self.fail_publish=False
         def tts(id):
             from models import Conversion
-            c=db.session.get(Conversion,id);self.tts_calls.append(c.uuid)
+            c=db.session.get(Conversion,id);self.tts_calls.append(c.uuid);self.tts_voices.append(c.voice)
             if self.fail_tts:
                 c.status='failed'
             else:
@@ -84,7 +85,7 @@ class BatchTests(unittest.TestCase):
         rows=[]
         for i in range(count):
             dt=utc_naive_to_pacific(now_utc()+timedelta(days=5+i))
-            rows.append(dict(date=dt.strftime('%Y-%m-%d'),time_local='05:59',timezone='America/Los_Angeles',feed_id='15',title=f'Test {i}',description='Public domain test',voice='onyx',quality='fast',repeat_annually='false',transcript_file=filename,sha256=hashlib.sha256(script).hexdigest()))
+            rows.append(dict(date=dt.strftime('%Y-%m-%d'),time_local='05:59',timezone='America/Los_Angeles',feed_id='15',title=f'Test {i}',description='Public domain test',voice='michael',repeat_annually='false',transcript_file=filename,sha256=hashlib.sha256(script).hexdigest()))
         if edit:edit(rows)
         buf=io.StringIO(); w=csv.DictWriter(buf,fieldnames=rows[0].keys());w.writeheader();w.writerows(rows)
         out=io.BytesIO()
@@ -182,9 +183,62 @@ class BatchTests(unittest.TestCase):
             res=self.client.get('/conversion/'+conv.uuid+'/progress');self.assertEqual(res.status_code,200);claim.assert_not_called()
 
     def test_parse_guards(self):
-        for edit in [lambda r:r[0].update(sha256='0'*64),lambda r:r[0].update(timezone='UTC'),lambda r:r[0].update(feed_id='16'),lambda r:r[1].update(date=r[0]['date']),lambda r:r[0].update(quality='quality')]:
+        for edit in [lambda r:r[0].update(sha256='0'*64),lambda r:r[0].update(timezone='UTC'),lambda r:r[0].update(feed_id='16'),lambda r:r[1].update(date=r[0]['date']),lambda r:r[0].update(voice='onyx'),lambda r:r[0].update(voice='alloy')]:
             with self.assertRaises(self.batcher.ManifestError):self.batcher.parse_archive(self.archive(edit=edit))
         with self.assertRaises(self.batcher.ManifestError):self.batcher.parse_archive(self.archive(filename='transcripts/../escape.txt'))
+
+    def test_new_batches_use_michael_and_need_no_openai_key(self):
+        from models import Conversion,PodcastBatch
+        self.assertIsNone(self.app.config['OPENAI_API_KEY'])
+        id=self.preview();self.batcher.run_batch(id);self.db.session.expire_all()
+        job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'complete',job.last_error)
+        self.assertEqual(self.tts_voices,['michael','michael'])
+        self.assertEqual({c.voice for c in Conversion.query.filter_by(user_id=self.user_id)},{'michael'})
+
+    def test_quality_column_is_optional_and_ignored_but_other_voices_are_rejected(self):
+        raw=self.archive(edit=lambda r:[x.update(quality='anything-at-all') for x in r])
+        self.assertEqual(len(self.batcher.parse_archive(raw)[1]),2)
+        self.assertEqual(len(self.batcher.parse_archive(self.archive())[1]),2)        # no quality column at all
+        for voice in ('onyx','alloy','Michael',''):
+            with self.assertRaises(self.batcher.ManifestError,msg=voice):
+                self.batcher.parse_archive(self.archive(edit=lambda r,v=voice:r[0].update(voice=v)))
+
+    def test_finished_onyx_episodes_are_left_alone(self):
+        import os
+        from models import Conversion,PodcastBatch,PodcastPublication
+        from podcast_publisher import now_utc
+        id=self.preview();job=self.db.session.get(PodcastBatch,id)
+        first=job.items.order_by(self.batcher.PodcastBatchItem.release_at_utc).first()
+        old_mp3=os.path.join(self.tmp.name,'old-onyx.mp3')
+        with open(old_mp3,'wb') as f:f.write(b'ID3'+b'0'*50)
+        onyx=Conversion(user_id=self.user_id,title=first.title,text=first.script,voice='onyx',tts_model='tts-1',status='completed',progress=100.0,file_path=old_mp3)
+        self.db.session.add(onyx);self.db.session.commit()
+        self.db.session.add(PodcastPublication(user_id=self.user_id,conversion_uuid=onyx.uuid,feed_id=15,feed_name='Daily Bible Audio',title=first.title,description=first.description,release_at_utc=first.release_at_utc,is_scheduled=True,is_recurring=False,object_key='k',media_url='https://audio.example.test/k.mp3',registered_at=now_utc(),podcastpal_episode_id=88))
+        self.db.session.commit();onyx_id=onyx.id
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        self.assertEqual(self.db.session.get(PodcastBatch,id).status,'complete')
+        self.assertEqual(job.items.filter_by(status='skipped').count(),1)
+        self.assertEqual(self.tts_voices,['michael'])                      # only the unpublished episode was rendered
+        kept=self.db.session.get(Conversion,onyx_id)
+        self.assertEqual((kept.voice,kept.status,kept.file_path),('onyx','completed',old_mp3));self.assertTrue(os.path.exists(old_mp3))
+        self.assertEqual(Conversion.query.filter_by(user_id=self.user_id,title=first.title).count(),1)   # no Michael copy made
+
+    def test_an_unfinished_onyx_conversion_halts_instead_of_silently_changing_voice(self):
+        from models import Conversion,PodcastBatch
+        id=self.preview();job=self.db.session.get(PodcastBatch,id)
+        first=job.items.order_by(self.batcher.PodcastBatchItem.release_at_utc).first()
+        onyx=Conversion(user_id=self.user_id,title=first.title,text=first.script,voice='onyx',tts_model='tts-1',status='completed',progress=100.0)
+        self.db.session.add(onyx);self.db.session.commit();first.conversion_uuid=onyx.uuid;self.db.session.commit()
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'paused');self.assertIn('differ from the manifest',job.last_error)
+        self.assertEqual(self.tts_calls,[])
+
+    def test_batch_will_not_start_when_michael_is_unavailable(self):
+        from models import PodcastBatch
+        id=self.preview();self.app.config['MAC_VOICE_EMAILS']=set()
+        self.batcher.run_batch(id);self.db.session.expire_all()
+        job=self.db.session.get(PodcastBatch,id);self.assertEqual(job.status,'paused');self.assertIn("Michael isn't available",job.last_error)
+        self.assertEqual((self.tts_calls,self.publish_calls),([],[]))
 
     def test_unauthorized_feed_and_user(self):
         from models import User
